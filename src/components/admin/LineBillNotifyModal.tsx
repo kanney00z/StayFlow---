@@ -3,11 +3,13 @@ import { motion, AnimatePresence } from 'motion/react';
 import { 
   Send, MessageCircle, Copy, Check, ExternalLink, 
   AlertCircle, AlertTriangle, CheckCircle2, Clock, Sparkles, Building2, 
-  User, CreditCard, ChevronRight, X, Loader2, Share2, Radio, Info, FileText
+  User, CreditCard, ChevronRight, X, Loader2, Share2, Radio, Info, FileText,
+  QrCode, Download
 } from 'lucide-react';
 import { UtilityBill, PropertyProfile } from '../../types';
 import { formatCurrency, formatDateThai } from '../../utils/formatters';
 import { BankLogo } from '../ui/BankLogo';
+import { generatePromptPayQRDataUrl } from '../../utils/promptpay';
 import { 
   sendLineBillReminder, 
   getLineShareText, 
@@ -48,6 +50,38 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
   const [copiedText, setCopiedText] = useState(false);
   const [botInfo, setBotInfo] = useState<any>(null);
   const [isLoadingBot, setIsLoadingBot] = useState(false);
+  const [qrDataUrl, setQrDataUrl] = useState<string>('');
+
+  // Generate PromptPay QR Code data URL for instant scanning & saving
+  useEffect(() => {
+    let active = true;
+    const cleanPromptPay = property.promptPayId?.replace(/[^0-9]/g, '');
+    if (cleanPromptPay && cleanPromptPay.length >= 9 && bill) {
+      generatePromptPayQRDataUrl(cleanPromptPay, Number(bill.grandTotal) || 0)
+        .then(url => {
+          if (active) setQrDataUrl(url);
+        })
+        .catch(err => {
+          console.error('Failed to generate PromptPay QR data url', err);
+          if (active) setQrDataUrl('');
+        });
+    } else {
+      setQrDataUrl('');
+    }
+    return () => {
+      active = false;
+    };
+  }, [property.promptPayId, bill?.grandTotal]);
+
+  const handleDownloadQR = () => {
+    if (!qrDataUrl || !bill) return;
+    const link = document.createElement('a');
+    link.href = qrDataUrl;
+    link.download = `PromptPay_QR_Room_${bill.roomNumber}_${bill.grandTotal}THB.png`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
 
   // Initialize target and load bot info
   useEffect(() => {
@@ -328,21 +362,69 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                       </div>
 
                       {/* Payment Method */}
-                      <div className="bg-emerald-50/80 border border-emerald-200/80 rounded-lg p-2.5 text-[11px] text-emerald-900">
-                        <div className="font-bold text-emerald-800 flex items-center gap-1 mb-1">
+                      <div className="bg-emerald-50/80 border border-emerald-200/80 rounded-lg p-2.5 text-[11px] text-emerald-900 space-y-1.5">
+                        <div className="font-bold text-emerald-800 flex items-center gap-1 mb-0.5">
                           <CreditCard className="w-3 h-3 text-emerald-600" />
                           <span>ช่องทางชำระเงิน</span>
                         </div>
                         {property.promptPayId && (
-                          <div className="font-mono">📲 พร้อมเพย์: {property.promptPayId}</div>
+                          <div className="bg-white/80 rounded p-1.5 border border-emerald-100 space-y-0.5">
+                            <div className="flex justify-between items-center">
+                              <span className="text-emerald-700">📲 พร้อมเพย์:</span>
+                              <span className="font-mono font-bold text-slate-900">{property.promptPayId}</span>
+                            </div>
+                            <div className="flex justify-between items-center">
+                              <span className="text-emerald-700">👤 ชื่อบัญชี:</span>
+                              <span className="font-bold text-slate-800">{property.promptPayName || property.name}</span>
+                            </div>
+                          </div>
                         )}
                         {property.bankAccount && (
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <BankLogo bank={property.bankName} size="xs" />
-                            <span>{property.bankName} {property.bankAccount}</span>
+                          <div className="bg-white/80 rounded p-1.5 border border-emerald-100 space-y-0.5">
+                            <div className="flex justify-between items-center">
+                              <div className="flex items-center gap-1 text-emerald-700">
+                                <BankLogo bank={property.bankName} size="xs" />
+                                <span>ธนาคาร:</span>
+                              </div>
+                              <span className="font-semibold text-slate-900">{property.bankName} {property.bankAccount}</span>
+                            </div>
+                            <div className="flex justify-between items-center">
+                              <span className="text-emerald-700">👤 ชื่อบัญชี:</span>
+                              <span className="font-bold text-slate-800">{property.bankAccountName || property.promptPayName || property.name}</span>
+                            </div>
                           </div>
                         )}
                       </div>
+
+                      {/* PromptPay QR Code Card in Preview */}
+                      {property.promptPayId && (
+                        <div className="bg-white rounded-xl border border-slate-200 p-2.5 flex flex-col items-center text-center shadow-xs">
+                          <div className="text-[11px] font-bold text-slate-800 flex items-center gap-1 mb-1">
+                            <QrCode className="w-3.5 h-3.5 text-emerald-600" />
+                            <span>สแกน QR Code เพื่อชำระเงิน</span>
+                          </div>
+                          <div className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-100 px-2 py-0.5 rounded-full mb-1.5">
+                            ยอดรวม: {formatCurrency(bill.grandTotal)} (ระบุยอดให้อัตโนมัติ)
+                          </div>
+                          {qrDataUrl ? (
+                            <img 
+                              src={qrDataUrl} 
+                              alt="PromptPay QR Code" 
+                              className="w-24 h-24 object-contain rounded-lg border border-slate-200 p-1 bg-white shadow-xs" 
+                            />
+                          ) : (
+                            <div className="w-24 h-24 flex items-center justify-center bg-slate-50 border border-slate-200 rounded-lg text-slate-400 text-[10px]">
+                              กำลังโหลด QR...
+                            </div>
+                          )}
+                          <div className="text-[10px] text-slate-700 font-bold mt-1 max-w-[200px] truncate">
+                            👤 ชื่อบัญชี: {property.promptPayName || property.name}
+                          </div>
+                          <div className="text-[9px] text-slate-400 mt-0.5">
+                            สแกนได้ด้วยแอปธนาคารทุกแห่งในไทย
+                          </div>
+                        </div>
+                      )}
 
                       {/* Custom Note Preview */}
                       {customNote && (
@@ -507,6 +589,40 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                           {shareText}
                         </div>
                       </div>
+
+                      {/* PromptPay QR Quick Download & Scan Card */}
+                      {property.promptPayId && qrDataUrl && (
+                        <div className="bg-emerald-50/70 border border-emerald-200/90 rounded-xl p-3 flex items-center justify-between gap-3">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <img 
+                              src={qrDataUrl} 
+                              alt="PromptPay QR" 
+                              className="w-12 h-12 bg-white rounded-lg border border-emerald-300 p-0.5 object-contain shrink-0 shadow-xs" 
+                            />
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-emerald-950 flex items-center gap-1">
+                                <QrCode className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                                <span className="truncate">QR Code พร้อมเพย์ ฿{formatCurrency(bill.grandTotal)}</span>
+                              </div>
+                              <div className="text-[11px] text-emerald-800 truncate">
+                                ชื่อบัญชี: <strong>{property.promptPayName || property.name}</strong>
+                              </div>
+                              <div className="text-[10px] text-emerald-600">
+                                สแกนจ่ายได้ทุกแอปธนาคาร ระบุยอดอัตโนมัติ
+                              </div>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={handleDownloadQR}
+                            className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-bold text-xs rounded-xl flex items-center gap-1.5 shrink-0 transition-all shadow-xs cursor-pointer"
+                            title="ดาวน์โหลดรูป QR Code เพื่อส่งให้ผู้เช่าใน LINE"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>บันทึกรูป QR</span>
+                          </button>
+                        </div>
+                      )}
 
                       {/* Helpful Links */}
                       <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">

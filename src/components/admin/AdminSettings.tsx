@@ -308,6 +308,19 @@ export const AdminSettings: React.FC<AdminSettingsProps> = ({
 
             <div>
               <label className="text-slate-700 font-semibold block mb-1">
+                ชื่อบัญชีธนาคาร (ชื่อผู้รับโอน)
+              </label>
+              <input
+                type="text"
+                placeholder="เช่น นาย สมชาย ใจดี หรือ บจก. หอพักสุขสมบูรณ์"
+                value={propForm.bankAccountName || ''}
+                onChange={(e) => setPropForm({ ...propForm, bankAccountName: e.target.value })}
+                className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2.5 text-slate-900 focus:bg-white focus:border-indigo-500 outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="text-slate-700 font-semibold block mb-1">
                 LINE Official ID สำหรับรับสลิปแจ้งโอน
               </label>
               <input

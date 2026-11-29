@@ -514,6 +514,67 @@ function sanitizeLineContactUri(lineIdRaw?: string): string {
   return defaultUri;
 }
 
+// PromptPay EMVCo Payload generator for real bank scanning
+function crc16(data: string): string {
+  let crc = 0xFFFF;
+  for (let i = 0; i < data.length; i++) {
+    crc ^= (data.charCodeAt(i) << 8);
+    for (let j = 0; j < 8; j++) {
+      if ((crc & 0x8000) !== 0) {
+        crc = ((crc << 1) ^ 0x1021) & 0xFFFF;
+      } else {
+        crc = (crc << 1) & 0xFFFF;
+      }
+    }
+  }
+  return crc.toString(16).toUpperCase().padStart(4, '0');
+}
+
+function formatPromptPayTarget(target: string): { type: '01' | '02' | '03'; formatted: string } {
+  const cleaned = target.replace(/[^0-9]/g, '');
+  if (cleaned.length === 13) {
+    return { type: '02', formatted: cleaned };
+  }
+  if (cleaned.length === 15) {
+    return { type: '03', formatted: cleaned };
+  }
+  let phone = cleaned;
+  if (phone.startsWith('66') && phone.length === 11) {
+    phone = '00' + phone;
+  } else if (phone.startsWith('0') && (phone.length === 10 || phone.length === 9)) {
+    phone = '0066' + phone.substring(1);
+  } else if (phone.length === 9 && !phone.startsWith('0')) {
+    phone = '0066' + phone;
+  } else {
+    phone = '0066' + phone.replace(/^0+/, '');
+  }
+  return { type: '01', formatted: phone };
+}
+
+function generatePromptPayPayload(target: string, amount?: number): string {
+  if (!target) return '';
+  const cleaned = target.replace(/[^0-9]/g, '');
+  if (!cleaned) return '';
+  const { type, formatted } = formatPromptPayTarget(cleaned);
+  const tag00 = '000201';
+  const isDynamic = typeof amount === 'number' && amount > 0;
+  const tag01 = isDynamic ? '010212' : '010211';
+  const aid = '0016A000000677010111';
+  const targetTag = `${type}${String(formatted.length).padStart(2, '0')}${formatted}`;
+  const tag29Value = `${aid}${targetTag}`;
+  const tag29 = `29${String(tag29Value.length).padStart(2, '0')}${tag29Value}`;
+  const tag53 = '5303764';
+  let tag54 = '';
+  if (isDynamic) {
+    const amtStr = Number(amount).toFixed(2);
+    tag54 = `54${String(amtStr.length).padStart(2, '0')}${amtStr}`;
+  }
+  const tag58 = '5802TH';
+  const rawWithoutCrc = `${tag00}${tag01}${tag29}${tag53}${tag54}${tag58}6304`;
+  const checksum = crc16(rawWithoutCrc);
+  return `${rawWithoutCrc}${checksum}`;
+}
+
 // Helper to construct the gorgeous LINE Flex Message
 function createBillFlexMessage(bill: any, property: any, customNote?: string) {
   const roomNumber = (bill.roomNumber || 'ไม่ระบุ').toString().trim();
@@ -526,8 +587,22 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
   const promptPayName = (property?.promptPayName || propertyName || '').toString().trim();
   const bankName = (property?.bankName || '').toString().trim();
   const bankAccount = (property?.bankAccount || '').toString().trim();
-  const bankAccountName = (property?.bankAccountName || propertyName || '').toString().trim();
+  const bankAccountName = (property?.bankAccountName || promptPayName || propertyName || '').toString().trim();
   const trimmedNote = (customNote && typeof customNote === 'string') ? customNote.trim() : '';
+
+  // PromptPay QR Code payload & image URL
+  const cleanPromptPay = promptPay.replace(/[^0-9]/g, '');
+  const hasPromptPayQR = cleanPromptPay.length >= 9;
+  let qrImageUrl = '';
+  let qrZoomUrl = '';
+  if (hasPromptPayQR) {
+    const rawTotal = Number(bill.grandTotal) || 0;
+    const qrPayload = generatePromptPayPayload(cleanPromptPay, rawTotal);
+    if (qrPayload) {
+      qrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=400x400&margin=10&data=${encodeURIComponent(qrPayload)}`;
+      qrZoomUrl = `https://api.qrserver.com/v1/create-qr-code/?size=600x600&margin=15&data=${encodeURIComponent(qrPayload)}`;
+    }
+  }
 
   const isOverdue = bill.paymentStatus === 'overdue';
   const headerStatusText = isOverdue ? '⚠️ เกินกำหนดชำระ' : '🔔 ถึงกำหนดชำระแล้ว';
@@ -807,20 +882,46 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
                 weight: 'bold',
                 color: '#166534'
               },
-              ...(promptPay ? [{
-                type: 'text',
-                text: `📲 พร้อมเพย์: ${promptPay}${promptPayName ? ` (${promptPayName})` : ''}`,
-                size: 'xs',
-                color: '#15803D',
-                margin: 'xs'
-              }] : []),
-              ...(bankName && bankAccount ? [{
-                type: 'text',
-                text: `🏦 ธนาคาร: ${bankName} ${bankAccount}${bankAccountName ? ` (${bankAccountName})` : ''}`,
-                size: 'xs',
-                color: '#15803D',
-                margin: 'xs'
-              }] : []),
+              ...(promptPay ? [
+                {
+                  type: 'box',
+                  layout: 'horizontal',
+                  margin: 'xs',
+                  contents: [
+                    { type: 'text', text: '📲 พร้อมเพย์:', size: 'xs', color: '#15803D', flex: 4 },
+                    { type: 'text', text: promptPay, size: 'xs', color: '#0F172A', weight: 'bold', flex: 6, align: 'end' }
+                  ]
+                },
+                {
+                  type: 'box',
+                  layout: 'horizontal',
+                  margin: 'xs',
+                  contents: [
+                    { type: 'text', text: '👤 ชื่อบัญชี:', size: 'xs', color: '#15803D', flex: 4 },
+                    { type: 'text', text: promptPayName, size: 'xs', color: '#0F172A', weight: 'bold', flex: 6, align: 'end', wrap: true }
+                  ]
+                }
+              ] : []),
+              ...(bankName && bankAccount ? [
+                {
+                  type: 'box',
+                  layout: 'horizontal',
+                  margin: promptPay ? 'sm' : 'xs',
+                  contents: [
+                    { type: 'text', text: '🏦 ธนาคาร:', size: 'xs', color: '#15803D', flex: 4 },
+                    { type: 'text', text: `${bankName} ${bankAccount}`, size: 'xs', color: '#0F172A', weight: 'bold', flex: 6, align: 'end', wrap: true }
+                  ]
+                },
+                {
+                  type: 'box',
+                  layout: 'horizontal',
+                  margin: 'xs',
+                  contents: [
+                    { type: 'text', text: '👤 ชื่อบัญชี:', size: 'xs', color: '#15803D', flex: 4 },
+                    { type: 'text', text: bankAccountName, size: 'xs', color: '#0F172A', weight: 'bold', flex: 6, align: 'end', wrap: true }
+                  ]
+                }
+              ] : []),
               ...(!promptPay && !(bankName && bankAccount) ? [{
                 type: 'text',
                 text: '📲 ติดต่อหอพักเพื่อรับเลขที่บัญชีชำระเงิน',
@@ -830,6 +931,70 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
               }] : [])
             ]
           },
+
+          // PromptPay QR Code container (Scan to pay)
+          ...(hasPromptPayQR && qrImageUrl ? [
+            {
+              type: 'box',
+              layout: 'vertical',
+              margin: 'md',
+              paddingAll: '14px',
+              backgroundColor: '#FFFFFF',
+              cornerRadius: '12px',
+              borderColor: '#CBD5E1',
+              borderWidth: '1px',
+              alignItems: 'center',
+              contents: [
+                {
+                  type: 'text',
+                  text: '📲 สแกน QR Code เพื่อชำระเงิน',
+                  size: 'xs',
+                  weight: 'bold',
+                  color: '#0F172A',
+                  align: 'center'
+                },
+                {
+                  type: 'text',
+                  text: `ยอดเงิน: ฿${grandTotal} (ระบุยอดให้อัตโนมัติ)`,
+                  size: 'xxs',
+                  color: '#166534',
+                  weight: 'bold',
+                  margin: 'xs',
+                  align: 'center'
+                },
+                {
+                  type: 'image',
+                  url: qrImageUrl,
+                  size: 'md',
+                  aspectRatio: '1:1',
+                  aspectMode: 'fit',
+                  action: {
+                    type: 'uri',
+                    label: 'เปิดรูป QR',
+                    uri: qrZoomUrl || qrImageUrl
+                  }
+                },
+                {
+                  type: 'text',
+                  text: `👤 ชื่อบัญชี: ${promptPayName}`,
+                  size: 'xxs',
+                  color: '#334155',
+                  weight: 'bold',
+                  align: 'center',
+                  margin: 'xs',
+                  wrap: true
+                },
+                {
+                  type: 'text',
+                  text: 'แตะที่รูปเพื่อดูภาพขยาย / บันทึกภาพไปสแกนในแอปธนาคาร',
+                  size: 'xxs',
+                  color: '#94A3B8',
+                  align: 'center',
+                  margin: 'xs'
+                }
+              ]
+            }
+          ] : []),
 
           // Optional custom note
           ...(trimmedNote ? [{

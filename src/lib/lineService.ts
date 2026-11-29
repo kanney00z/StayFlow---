@@ -439,8 +439,9 @@ ${bill.commonFee > 0 ? `4. ค่าส่วนกลาง: ${formatCurrency(b
 ${bill.paidAmount && bill.paidAmount > 0 ? `💵 ชำระแล้ว: ${formatCurrency(bill.paidAmount)} (คงเหลือ: ${formatCurrency(Math.max(0, bill.grandTotal - bill.paidAmount))})\n` : ''}📅 กำหนดชำระภายใน: ${formatDateThai(bill.dueDate)}
 ----------------------------------------
 💳 ช่องทางการชำระเงิน:
-${property.promptPayId ? `📲 พร้อมเพย์: ${property.promptPayId} (${property.promptPayName || property.name})` : ''}
-${property.bankAccount ? `🏦 ธนาคาร: ${property.bankName} ${property.bankAccount} (${property.bankAccountName || property.name})` : ''}
+${property.promptPayId ? `📲 พร้อมเพย์: ${property.promptPayId}\n👤 ชื่อบัญชี: ${property.promptPayName || property.name}` : ''}
+${property.bankAccount ? `🏦 ธนาคาร: ${property.bankName} ${property.bankAccount}\n👤 ชื่อบัญชี: ${property.bankAccountName || property.promptPayName || property.name}` : ''}
+${property.promptPayId ? `\n📲 สแกน QR Code ชำระเงินได้ผ่านแอปธนาคารทุกแห่ง` : ''}
 ${customNote ? `\n💬 ข้อความเพิ่มเติม: ${customNote}` : ''}
 เมื่อโอนเงินแล้ว กรุณาส่งสลิปแจ้งโอนในแชทนี้ได้เลยครับ/ค่ะ 🙏`;
 }
