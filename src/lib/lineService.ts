@@ -301,13 +301,95 @@ export function generateLineContractShareText(
   return text;
 }
 
+const MAX_LINE_SHARE_ENCODED_LENGTH = 1600;
+
+/**
+ * Sanitize and build a LINE Official Account contact URL (https://line.me/R/ti/p/@...)
+ */
+export function getLineContactUri(lineIdRaw?: string): string {
+  const defaultUri = `https://line.me/R/ti/p/${DEFAULT_LINE_BOT_BASIC_ID}`;
+  if (!lineIdRaw || typeof lineIdRaw !== 'string') return defaultUri;
+  const trimmed = lineIdRaw.trim();
+  if (!trimmed || trimmed === '@premier_stay' || trimmed === '@apartment') return defaultUri;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      return new URL(trimmed.replace(/\s+/g, '')).toString();
+    } catch {
+      return defaultUri;
+    }
+  }
+  const cleanId = trimmed.replace(/\s+/g, '').replace(/^@+/, '');
+  if (/^[a-zA-Z0-9._-]+$/.test(cleanId)) {
+    return `https://line.me/R/ti/p/@${cleanId}`;
+  }
+  return defaultUri;
+}
+
+/**
+ * LINE's https://line.me/R/msg/text/? endpoint redirects through social-plugins.line.me
+ * and access.line.me, triple-encoding query parameters. When encodeURIComponent(text).length
+ * exceeds ~2,150 chars (~240 Thai chars), social-plugins.line.me returns HTTP ERROR 400.
+ * This helper guarantees the encoded payload never exceeds MAX_LINE_SHARE_ENCODED_LENGTH.
+ */
+export function buildSafeLineShareUrl(fullText: string, compactFallbackText?: string): string {
+  const fullEncoded = encodeURIComponent(fullText);
+  if (fullEncoded.length <= MAX_LINE_SHARE_ENCODED_LENGTH) {
+    return `https://line.me/R/msg/text/?${fullEncoded}`;
+  }
+
+  const candidate = compactFallbackText && compactFallbackText.trim()
+    ? compactFallbackText.trim()
+    : fullText;
+
+  if (encodeURIComponent(candidate).length <= MAX_LINE_SHARE_ENCODED_LENGTH) {
+    return `https://line.me/R/msg/text/?${encodeURIComponent(candidate)}`;
+  }
+
+  // Safely trim by Unicode code points (avoiding split surrogate pairs / emojis)
+  const chars = Array.from(candidate);
+  let low = 0;
+  let high = chars.length;
+  const suffix = '...';
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    const slice = chars.slice(0, mid).join('') + suffix;
+    if (encodeURIComponent(slice).length <= MAX_LINE_SHARE_ENCODED_LENGTH) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  const safeText = chars.slice(0, low).join('') + suffix;
+  return `https://line.me/R/msg/text/?${encodeURIComponent(safeText)}`;
+}
+
+export function getCompactLineContractShareText(
+  contract: LeaseContract,
+  property: PropertyProfile,
+  customNote?: string
+): string {
+  const propertyName = property?.name || 'หอพัก';
+  const startDateStr = formatDateThai(contract.startDate);
+  const endDateStr = contract.endDate ? formatDateThai(contract.endDate) : 'ตามสัญญา';
+  let text = `📜 สัญญาเช่าห้อง ${contract.roomNumber} (${propertyName})\n`;
+  text += `ผู้เช่า: ${contract.lesseeName}\n`;
+  text += `เช่า: ${startDateStr} - ${endDateStr}\n`;
+  text += `ค่าเช่า: ${formatCurrency(contract.monthlyRent)}/ด. | ประกัน: ${formatCurrency(contract.depositAmount)}\n`;
+  if (customNote && customNote.trim()) {
+    text += `หมายเหตุ: ${customNote.trim()}\n`;
+  }
+  text += `ขอบคุณครับ/ค่ะ 🙏`;
+  return text;
+}
+
 export function getLineContractShareUrl(
   contract: LeaseContract,
   property: PropertyProfile,
   customNote?: string
 ): string {
-  const text = generateLineContractShareText(contract, property, customNote);
-  return `https://line.me/R/msg/text/?${encodeURIComponent(text)}`;
+  const fullText = generateLineContractShareText(contract, property, customNote);
+  const compactText = getCompactLineContractShareText(contract, property, customNote);
+  return buildSafeLineShareUrl(fullText, compactText);
 }
 
 export async function sendLineTestMessage(
@@ -447,15 +529,43 @@ ${customNote ? `\n💬 ข้อความเพิ่มเติม: ${custo
 }
 
 /**
- * Build 1-click LINE app share URL
+ * Compact bill summary guaranteed to stay well within LINE's URL limit
+ */
+export function getCompactLineShareText(
+  bill: UtilityBill,
+  property: PropertyProfile,
+  customNote?: string
+): string {
+  const lines = [
+    `🔔 แจ้งบิลห้อง ${bill.roomNumber} (${bill.monthYear})`,
+    `ผู้เช่า: ${bill.tenantName}`,
+    `ค่าเช่า ${formatCurrency(bill.roomRentAmount)} | น้ำ ${formatCurrency(bill.waterAmount)} | ไฟ ${formatCurrency(bill.elecAmount)}`,
+    `💰 ยอดรวม: ${formatCurrency(bill.grandTotal)}`,
+    `📅 กำหนด: ${formatDateThai(bill.dueDate)}`,
+  ];
+  if (property.promptPayId) {
+    lines.push(`📲 พร้อมเพย์: ${property.promptPayId} (${property.promptPayName || property.name})`);
+  } else if (property.bankAccount) {
+    lines.push(`🏦 ${property.bankName} ${property.bankAccount} (${property.bankAccountName || property.name})`);
+  }
+  if (customNote && customNote.trim()) {
+    lines.push(`💬 ${customNote.trim()}`);
+  }
+  lines.push(`โอนแล้วส่งสลิปในแชทนี้ได้เลยครับ 🙏`);
+  return lines.join('\n');
+}
+
+/**
+ * Build 1-click LINE app share URL (safely bounded so social-plugins.line.me never returns HTTP 400)
  */
 export function getLineShareUrl(
   bill: UtilityBill,
   property: PropertyProfile,
   customNote?: string
 ): string {
-  const text = getLineShareText(bill, property, customNote);
-  return `https://line.me/R/msg/text/?${encodeURIComponent(text)}`;
+  const fullText = getLineShareText(bill, property, customNote);
+  const compactText = getCompactLineShareText(bill, property, customNote);
+  return buildSafeLineShareUrl(fullText, compactText);
 }
 
 /**

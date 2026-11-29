@@ -14,7 +14,8 @@ import {
   DEFAULT_LINE_CHANNEL_ACCESS_TOKEN,
   DEFAULT_LINE_BOT_BASIC_ID,
   DEFAULT_LINE_BOT_NAME,
-  LineBotInfoResponse
+  LineBotInfoResponse,
+  buildSafeLineShareUrl
 } from '../../lib/lineService';
 
 interface LineSettingsSectionProps {
@@ -80,7 +81,7 @@ export const LineSettingsSection: React.FC<LineSettingsSectionProps> = ({
 ยินดีต้อนรับสู่ระบบแจ้งเตือนค่าเช่าและค่าน้ำ-ค่าไฟอัตโนมัติ
 ✅ สถานะ: ระบบ LINE พร้อมใช้งาน 100%
 สามารถเลือกส่งแชทให้ผู้เช่าหรือกลุ่มหอพักได้ทันที 🙏`;
-    const url = `https://line.me/R/msg/text/?${encodeURIComponent(sampleMsg)}`;
+    const url = buildSafeLineShareUrl(sampleMsg);
     window.open(url, '_blank', 'noopener,noreferrer');
   };
 

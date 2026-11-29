@@ -134,14 +134,19 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
 
   const handleOpenLineShare = () => {
     handleCopyText();
-    // Use window.open with fallback
     try {
       const win = window.open(shareUrl, '_blank', 'noopener,noreferrer');
       if (!win) {
-        window.location.href = shareUrl;
+        setSendResult({
+          success: true,
+          message: 'คัดลอกข้อความบิลลงคลิปบอร์ดแล้ว! (เบราว์เซอร์บล็อกหน้าต่างป๊อปอัป กรุณากดปุ่ม "2. เปิดแอป LINE ส่งผู้เช่า" หรือวางข้อความส่งใน LINE ได้เลย)'
+        });
       }
     } catch {
-      window.location.href = shareUrl;
+      setSendResult({
+        success: true,
+        message: 'คัดลอกข้อความบิลลงคลิปบอร์ดแล้ว! กรุณานำไปวางส่งในแอป LINE ได้ทันที'
+      });
     }
   };
 
@@ -436,14 +441,16 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
 
                     {/* Card Footer Buttons (Simulated LINE Buttons) */}
                     <div className="p-3 bg-slate-50 border-t border-slate-200 space-y-1.5">
-                      <button 
-                        type="button"
-                        onClick={handleOpenLineShare}
+                      <a
+                        href={shareUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={handleCopyText}
                         className="w-full py-2 bg-[#06C755] hover:bg-[#05b34c] text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition-colors cursor-pointer"
                       >
                         <MessageCircle className="w-3.5 h-3.5" />
                         <span>💬 ส่งสลิปแจ้งโอน / ติดต่อหอพัก</span>
-                      </button>
+                      </a>
                     </div>
                   </div>
                 </div>

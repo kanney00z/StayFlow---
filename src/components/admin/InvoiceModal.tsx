@@ -16,6 +16,7 @@ import { printHtmlContent, generateInvoiceHtml, downloadHtmlFile } from '../../u
 import { LineBillNotifyModal } from './LineBillNotifyModal';
 import { BankLogo } from '../ui/BankLogo';
 import { BankSelector } from '../ui/BankSelector';
+import { buildSafeLineShareUrl, getCompactLineShareText } from '../../lib/lineService';
 
 interface InvoiceModalProps {
   bill: UtilityBill | null;
@@ -200,7 +201,8 @@ ${bill.paidAmount && bill.paidAmount > 0 ? `💵 ชำระแล้ว: ${for
   const handleOpenDirectLineShare = () => {
     handleCopyLineText();
     const text = getLineInvoiceText();
-    const lineUrl = `https://line.me/R/msg/text/?${encodeURIComponent(text)}`;
+    const compact = getCompactLineShareText(bill, property);
+    const lineUrl = buildSafeLineShareUrl(text, compact);
     const win = window.open(lineUrl, '_blank', 'noopener,noreferrer');
     if (!win || win.closed || typeof win.closed === 'undefined') {
       setShowLineNotifyModal(true);

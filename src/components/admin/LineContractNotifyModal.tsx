@@ -92,9 +92,19 @@ export const LineContractNotifyModal: React.FC<LineContractNotifyModalProps> = (
 
   const handleOpenLineShare = () => {
     handleCopyText();
-    const newWindow = window.open(shareUrl, '_blank', 'noopener,noreferrer');
-    if (!newWindow || newWindow.closed || typeof newWindow.closed === 'undefined') {
-      window.location.href = shareUrl;
+    try {
+      const newWindow = window.open(shareUrl, '_blank', 'noopener,noreferrer');
+      if (!newWindow || newWindow.closed || typeof newWindow.closed === 'undefined') {
+        setSendResult({
+          success: true,
+          message: 'คัดลอกข้อความสัญญาลงคลิปบอร์ดแล้ว! กรุณานำไปวางส่งในแอป LINE ได้ทันที'
+        });
+      }
+    } catch {
+      setSendResult({
+        success: true,
+        message: 'คัดลอกข้อความสัญญาลงคลิปบอร์ดแล้ว! กรุณานำไปวางส่งในแอป LINE ได้ทันที'
+      });
     }
   };
 
@@ -297,15 +307,17 @@ export const LineContractNotifyModal: React.FC<LineContractNotifyModalProps> = (
                       )}
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={handleOpenLineShare}
+                    <a
+                      href={shareUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={handleCopyText}
                       className="py-3 px-4 bg-[#06C755] hover:bg-[#05b34c] active:scale-[0.99] text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 shadow-md shadow-emerald-950/20 transition-all cursor-pointer text-center"
                     >
                       <Share2 className="w-4 h-4" />
                       <span>2. เปิดแอป LINE ส่งผู้เช่า</span>
                       <ExternalLink className="w-3.5 h-3.5 opacity-80" />
-                    </button>
+                    </a>
                   </div>
 
                   {/* Formatted Contract Message Box */}
