@@ -11,7 +11,7 @@ app.use(express.json({ limit: '15mb' }));
 
 // -------------------------------------------------------------
 // Server-Side Data Persistence & Real-time Sync Engine
-// (Ensures data syncs across devices/tabs even if Supabase free quota is exceeded)
+// (Ensures data syncs across devices/tabs instantaneously via SSE + disk persistence)
 // -------------------------------------------------------------
 const DATA_DIR = path.join(process.cwd(), 'data');
 const STATE_FILE = path.join(DATA_DIR, 'dorm_state.json');
@@ -34,11 +34,73 @@ try {
   console.warn('Could not load saved state from disk:', e);
 }
 
+let stateVersion: number = typeof inMemoryState?.version === 'number' ? inMemoryState.version : (inMemoryState ? 1 : 0);
+let lastSenderId: string = typeof inMemoryState?.senderId === 'string' ? inMemoryState.senderId : '';
+const sseClients = new Set<Response>();
+
+function persistStateToDisk() {
+  try {
+    fs.writeFileSync(STATE_FILE, JSON.stringify(inMemoryState, null, 2), 'utf-8');
+  } catch (writeErr) {
+    console.warn('Could not write state to disk:', writeErr);
+  }
+}
+
+function broadcastServerSync(eventPayload: { version: number; updatedAt: number; senderId?: string; reason?: string }) {
+  const payloadStr = `event: sync_update\ndata: ${JSON.stringify(eventPayload)}\n\n`;
+  for (const client of sseClients) {
+    try {
+      client.write(payloadStr);
+    } catch {
+      sseClients.delete(client);
+    }
+  }
+}
+
+app.get('/api/sync/stream', (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  sseClients.add(res);
+  try {
+    res.write(
+      `event: connected\ndata: ${JSON.stringify({
+        version: stateVersion,
+        updatedAt: inMemoryState?.updatedAt || null,
+        senderId: lastSenderId,
+        serverTime: Date.now()
+      })}\n\n`
+    );
+  } catch {
+    sseClients.delete(res);
+    return;
+  }
+
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(': keepalive\n\n');
+    } catch {
+      clearInterval(keepAlive);
+      sseClients.delete(res);
+    }
+  }, 25000);
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    sseClients.delete(res);
+  });
+});
+
 app.get('/api/sync/state', (req: Request, res: Response) => {
   res.json({
     success: true,
     data: inMemoryState,
+    version: stateVersion,
     updatedAt: inMemoryState?.updatedAt || null,
+    senderId: lastSenderId,
     serverTime: Date.now()
   });
 });
@@ -51,17 +113,23 @@ app.post('/api/sync/state', (req: Request, res: Response) => {
       return;
     }
     const updatedAt = Date.now();
+    stateVersion += 1;
+    lastSenderId = typeof payload.senderId === 'string' ? payload.senderId : '';
     inMemoryState = {
       ...inMemoryState,
       ...payload,
+      version: stateVersion,
+      senderId: lastSenderId,
       updatedAt
     };
-    try {
-      fs.writeFileSync(STATE_FILE, JSON.stringify(inMemoryState, null, 2), 'utf-8');
-    } catch (writeErr) {
-      console.warn('Could not write state to disk:', writeErr);
-    }
-    res.json({ success: true, updatedAt });
+    persistStateToDisk();
+    broadcastServerSync({
+      version: stateVersion,
+      updatedAt,
+      senderId: lastSenderId,
+      reason: 'state_update'
+    });
+    res.json({ success: true, version: stateVersion, updatedAt });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -70,16 +138,18 @@ app.post('/api/sync/state', (req: Request, res: Response) => {
 app.delete('/api/sync/booking/:id', (req: Request, res: Response) => {
   try {
     const bookingId = req.params.id;
+    const senderId = typeof req.query.senderId === 'string' ? req.query.senderId : '';
     if (inMemoryState && Array.isArray(inMemoryState.bookings)) {
       inMemoryState.bookings = inMemoryState.bookings.filter((b: any) => b.id !== bookingId);
+      stateVersion += 1;
+      lastSenderId = senderId;
+      inMemoryState.version = stateVersion;
+      inMemoryState.senderId = senderId;
       inMemoryState.updatedAt = Date.now();
-      try {
-        fs.writeFileSync(STATE_FILE, JSON.stringify(inMemoryState, null, 2), 'utf-8');
-      } catch (e) {
-        console.warn('Write error:', e);
-      }
+      persistStateToDisk();
+      broadcastServerSync({ version: stateVersion, updatedAt: inMemoryState.updatedAt, senderId, reason: 'delete_booking' });
     }
-    res.json({ success: true, updatedAt: inMemoryState?.updatedAt || Date.now() });
+    res.json({ success: true, version: stateVersion, updatedAt: inMemoryState?.updatedAt || Date.now() });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -87,21 +157,22 @@ app.delete('/api/sync/booking/:id', (req: Request, res: Response) => {
 
 app.post('/api/sync/clear-bookings', (req: Request, res: Response) => {
   try {
-    const { mode } = req.body || {};
+    const { mode, senderId = '' } = req.body || {};
     if (inMemoryState && Array.isArray(inMemoryState.bookings)) {
       if (mode === 'all') {
         inMemoryState.bookings = [];
       } else {
         inMemoryState.bookings = inMemoryState.bookings.filter((b: any) => b.paymentStatus === 'pending');
       }
+      stateVersion += 1;
+      lastSenderId = senderId;
+      inMemoryState.version = stateVersion;
+      inMemoryState.senderId = senderId;
       inMemoryState.updatedAt = Date.now();
-      try {
-        fs.writeFileSync(STATE_FILE, JSON.stringify(inMemoryState, null, 2), 'utf-8');
-      } catch (e) {
-        console.warn('Write error:', e);
-      }
+      persistStateToDisk();
+      broadcastServerSync({ version: stateVersion, updatedAt: inMemoryState.updatedAt, senderId, reason: 'clear_bookings' });
     }
-    res.json({ success: true, updatedAt: inMemoryState?.updatedAt || Date.now() });
+    res.json({ success: true, version: stateVersion, updatedAt: inMemoryState?.updatedAt || Date.now() });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -110,16 +181,18 @@ app.post('/api/sync/clear-bookings', (req: Request, res: Response) => {
 app.delete('/api/sync/tenant/:id', (req: Request, res: Response) => {
   try {
     const tenantId = req.params.id;
+    const senderId = typeof req.query.senderId === 'string' ? req.query.senderId : '';
     if (inMemoryState && Array.isArray(inMemoryState.tenants)) {
       inMemoryState.tenants = inMemoryState.tenants.filter((t: any) => t.id !== tenantId);
+      stateVersion += 1;
+      lastSenderId = senderId;
+      inMemoryState.version = stateVersion;
+      inMemoryState.senderId = senderId;
       inMemoryState.updatedAt = Date.now();
-      try {
-        fs.writeFileSync(STATE_FILE, JSON.stringify(inMemoryState, null, 2), 'utf-8');
-      } catch (e) {
-        console.warn('Write error:', e);
-      }
+      persistStateToDisk();
+      broadcastServerSync({ version: stateVersion, updatedAt: inMemoryState.updatedAt, senderId, reason: 'delete_tenant' });
     }
-    res.json({ success: true, updatedAt: inMemoryState?.updatedAt || Date.now() });
+    res.json({ success: true, version: stateVersion, updatedAt: inMemoryState?.updatedAt || Date.now() });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -128,16 +201,18 @@ app.delete('/api/sync/tenant/:id', (req: Request, res: Response) => {
 app.delete('/api/sync/bill/:id', (req: Request, res: Response) => {
   try {
     const billId = req.params.id;
+    const senderId = typeof req.query.senderId === 'string' ? req.query.senderId : '';
     if (inMemoryState && Array.isArray(inMemoryState.bills)) {
       inMemoryState.bills = inMemoryState.bills.filter((b: any) => b.id !== billId);
+      stateVersion += 1;
+      lastSenderId = senderId;
+      inMemoryState.version = stateVersion;
+      inMemoryState.senderId = senderId;
       inMemoryState.updatedAt = Date.now();
-      try {
-        fs.writeFileSync(STATE_FILE, JSON.stringify(inMemoryState, null, 2), 'utf-8');
-      } catch (e) {
-        console.warn('Write error:', e);
-      }
+      persistStateToDisk();
+      broadcastServerSync({ version: stateVersion, updatedAt: inMemoryState.updatedAt, senderId, reason: 'delete_bill' });
     }
-    res.json({ success: true, updatedAt: inMemoryState?.updatedAt || Date.now() });
+    res.json({ success: true, version: stateVersion, updatedAt: inMemoryState?.updatedAt || Date.now() });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }

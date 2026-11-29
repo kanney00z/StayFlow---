@@ -1,4 +1,4 @@
-import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { createClient, SupabaseClient, RealtimeChannel } from '@supabase/supabase-js';
 import { 
   Room, Tenant, Booking, UtilityBill, 
   PropertyProfile, UtilityRateConfig 
@@ -12,7 +12,7 @@ export interface SupabaseConfig {
 export interface RealtimeSyncPayload {
   senderId: string;
   timestamp: number;
-  action: 'ROOMS_UPDATE' | 'BILLS_UPDATE' | 'BOOKINGS_UPDATE' | 'TENANTS_UPDATE' | 'PROPERTY_UPDATE' | 'CONFIG_UPDATE' | 'FULL_SYNC';
+  action: 'ROOMS_UPDATE' | 'BILLS_UPDATE' | 'BOOKINGS_UPDATE' | 'TENANTS_UPDATE' | 'PROPERTY_UPDATE' | 'CONFIG_UPDATE' | 'FULL_SYNC' | 'REFRESH_FROM_CLOUD';
   data: any;
 }
 
@@ -26,6 +26,11 @@ const STORAGE_KEY_SUPABASE_URL = 'stayflow_supabase_url';
 const STORAGE_KEY_SUPABASE_KEY = 'stayflow_supabase_key';
 
 let cachedClient: SupabaseClient | null = null;
+let activeRealtimeChannel: RealtimeChannel | null = null;
+
+export function setActiveRealtimeChannel(channel: RealtimeChannel | null) {
+  activeRealtimeChannel = channel;
+}
 
 /**
  * Get the public URL accessible by any mobile phone/device without authentication barriers
@@ -305,16 +310,36 @@ export function broadcastRealtimeChange(
   if (!supabase) return;
 
   try {
-    const channel = supabase.channel(channelName);
+    const channel = activeRealtimeChannel || supabase.channel(channelName);
+    let safeAction: RealtimeSyncPayload['action'] = action;
+    let safeData: any = data;
+
+    // Guard against Supabase Realtime Broadcast message size limits (~100KB safe cap)
+    // e.g. when bills contain large base64 slip images
+    try {
+      const serialized = JSON.stringify(data);
+      if (serialized && serialized.length > 65000) {
+        safeAction = 'REFRESH_FROM_CLOUD';
+        safeData = { sourceAction: action };
+      }
+    } catch {
+      safeAction = 'REFRESH_FROM_CLOUD';
+      safeData = { sourceAction: action };
+    }
+
+    const messagePayload: RealtimeSyncPayload = {
+      senderId: CLIENT_SESSION_ID,
+      timestamp: Date.now(),
+      action: safeAction,
+      data: safeData,
+    };
+
     channel.send({
       type: 'broadcast',
       event: 'STATE_CHANGED',
-      payload: {
-        senderId: CLIENT_SESSION_ID,
-        timestamp: Date.now(),
-        action,
-        data,
-      },
+      payload: messagePayload,
+    }).catch((err: any) => {
+      console.warn('Realtime broadcast send warning:', err);
     });
   } catch (err) {
     console.warn('Realtime broadcast failed:', err);
@@ -784,6 +809,7 @@ export async function savePropertyToCloud(property: PropertyProfile): Promise<{ 
       prompt_pay_name: property.promptPayName || '',
       line_id: property.lineId || '',
       notes: property.tagline || '',
+      updated_at: new Date().toISOString(),
     };
 
     const payloadComprehensive: any = {

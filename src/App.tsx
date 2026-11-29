@@ -7,7 +7,7 @@ import { BookingTenantList } from './components/admin/BookingTenantList';
 import { AdminSettings } from './components/admin/AdminSettings';
 import { InvoiceModal } from './components/admin/InvoiceModal';
 import { ClientBookingView } from './components/client/ClientBookingView';
-import { CheckCircle2, Cloud, RefreshCw, X } from 'lucide-react';
+import { CheckCircle2, X } from 'lucide-react';
 
 import { 
   Room, Tenant, Booking, UtilityRateConfig, 
@@ -28,16 +28,13 @@ import { safeStorage } from './lib/storage';
 import { 
   fetchServerState, 
   saveServerState, 
-  deleteBookingFromServer,
-  clearBookingsFromServer,
-  deleteTenantFromServer,
-  deleteBillFromServer,
-  ServerSyncData 
+  subscribeToServerSync,
 } from './lib/serverSync';
 
 import {
   getSupabase,
   broadcastRealtimeChange,
+  setActiveRealtimeChannel,
   fetchAllFromSupabase,
   syncAllToSupabase,
   savePropertyToCloud,
@@ -63,8 +60,10 @@ export default function App() {
   const [currentMode, setCurrentMode] = useState<'admin' | 'client'>('admin');
   const [adminTab, setAdminTab] = useState<'dashboard' | 'rooms' | 'utilities' | 'bookings' | 'settings'>('dashboard');
 
-  // Supabase Real-Time State
-  const [isRealtimeConnected, setIsRealtimeConnected] = useState<boolean>(false);
+  // Real-Time Connection States (Supabase Realtime OR Server SSE)
+  const [isSupabaseLive, setIsSupabaseLive] = useState<boolean>(false);
+  const [isServerSseLive, setIsServerSseLive] = useState<boolean>(false);
+  const isRealtimeConnected = isSupabaseLive || isServerSseLive;
   const isInitialCloudFetched = useRef(false);
 
   // Application Persistent / Memory States
@@ -108,29 +107,13 @@ export default function App() {
   const [selectedBillForInvoice, setSelectedBillForInvoice] = useState<UtilityBill | null>(null);
   const [isInvoiceModalOpen, setIsInvoiceModalOpen] = useState(false);
   const [syncToastMessage, setSyncToastMessage] = useState<string | null>(null);
-  const [isFetchingCloud, setIsFetchingCloud] = useState<boolean>(false);
 
-  // Auto-detect Sync from URL on mount
+  // Auto-detect Sync from URL on mount (runs before initDataHydration & Supabase subscription)
   useEffect(() => {
     const applied = parseAndApplySyncFromUrl();
     if (applied) {
       setSyncToastMessage('📱 ซิงค์ข้อมูลจากคอมพิวเตอร์สำเร็จ! เชื่อมต่อฐานข้อมูล Cloud เรียบร้อยแล้ว');
       setTimeout(() => setSyncToastMessage(null), 6000);
-      
-      // Force refresh data from cloud
-      setIsFetchingCloud(true);
-      fetchAllFromSupabase().then((cloudData) => {
-        if (cloudData) {
-          if (cloudData.property) setProperty(cloudData.property);
-          if (cloudData.utilityConfig) setUtilityConfig(cloudData.utilityConfig);
-          if (cloudData.rooms && cloudData.rooms.length > 0) setRooms(cloudData.rooms);
-          if (cloudData.tenants && cloudData.tenants.length > 0) setTenants(cloudData.tenants);
-          if (cloudData.bookings && cloudData.bookings.length > 0) setBookings(cloudData.bookings);
-          if (cloudData.bills && cloudData.bills.length > 0) setBills(cloudData.bills);
-        }
-      }).finally(() => {
-        setIsFetchingCloud(false);
-      });
     }
   }, []);
 
@@ -159,9 +142,110 @@ export default function App() {
     safeStorage.setItem('stayflow_bills', bills);
   }, [bills]);
 
-  // Last server state update timestamp to avoid re-applying our own changes
+  // Authoritative sync tracking refs (prevents stale closures, clock-skew, & echo loops)
   const lastLocalSaveTimestamp = useRef<number>(0);
-  const isServerSyncActive = useRef<boolean>(false);
+  const lastServerVersionRef = useRef<number>(0);
+  const isHydratedRef = useRef<boolean>(false);
+  const selectedBillIdRef = useRef<string | null>(null);
+  const latestStateRef = useRef({
+    property,
+    utilityConfig,
+    rooms,
+    tenants,
+    bookings,
+    bills,
+  });
+
+  latestStateRef.current = {
+    property,
+    utilityConfig,
+    rooms,
+    tenants,
+    bookings,
+    bills,
+  };
+  selectedBillIdRef.current = selectedBillForInvoice?.id || null;
+
+  // Apply remote state cleanly without triggering local save loops
+  const applyRemoteState = (incoming: {
+    property?: PropertyProfile;
+    utilityConfig?: UtilityRateConfig;
+    rooms?: Room[];
+    tenants?: Tenant[];
+    bookings?: Booking[];
+    bills?: UtilityBill[];
+  }) => {
+    const curr = latestStateRef.current;
+
+    if (incoming.property && incoming.property.name) {
+      const mergedProp: PropertyProfile = {
+        ...curr.property,
+        ...incoming.property,
+        email: incoming.property.email || curr.property.email || '',
+        wifiSsid: incoming.property.wifiSsid || curr.property.wifiSsid || '',
+        wifiPass: incoming.property.wifiPass || curr.property.wifiPass || '',
+      };
+      latestStateRef.current.property = mergedProp;
+      setProperty(mergedProp);
+      safeStorage.setItem('stayflow_property', mergedProp);
+    }
+
+    if (incoming.utilityConfig) {
+      latestStateRef.current.utilityConfig = incoming.utilityConfig;
+      setUtilityConfig(incoming.utilityConfig);
+      safeStorage.setItem('stayflow_utility_config', incoming.utilityConfig);
+    }
+
+    if (Array.isArray(incoming.rooms) && incoming.rooms.length > 0) {
+      latestStateRef.current.rooms = incoming.rooms;
+      setRooms(incoming.rooms);
+      safeStorage.setItem('stayflow_rooms', incoming.rooms);
+    }
+
+    if (Array.isArray(incoming.tenants)) {
+      latestStateRef.current.tenants = incoming.tenants;
+      setTenants(incoming.tenants);
+      safeStorage.setItem('stayflow_tenants', incoming.tenants);
+    }
+
+    if (Array.isArray(incoming.bookings)) {
+      latestStateRef.current.bookings = incoming.bookings;
+      setBookings(incoming.bookings);
+      safeStorage.setItem('stayflow_bookings', incoming.bookings);
+    }
+
+    if (Array.isArray(incoming.bills)) {
+      latestStateRef.current.bills = incoming.bills;
+      setBills(incoming.bills);
+      safeStorage.setItem('stayflow_bills', incoming.bills);
+      if (selectedBillIdRef.current) {
+        const updatedOpenBill = incoming.bills.find(b => b.id === selectedBillIdRef.current);
+        if (updatedOpenBill) {
+          setSelectedBillForInvoice(updatedOpenBill);
+        }
+      }
+    }
+  };
+
+  // Persist a local mutation atomically to localStorage, Server SSE, Supabase Broadcast, and Supabase DB
+  const persistToServer = async (snapshot: typeof latestStateRef.current) => {
+    const res = await saveServerState({
+      ...snapshot,
+      senderId: CLIENT_SESSION_ID,
+      updatedAt: Date.now(),
+    });
+    if (res.success && typeof res.version === 'number') {
+      lastServerVersionRef.current = Math.max(lastServerVersionRef.current, res.version);
+    }
+  };
+
+  // Helper to broadcast changes to other devices via Supabase
+  const notifyRealtimeChange = (action: RealtimeSyncPayload['action'], data: any) => {
+    const supabase = getSupabase();
+    if (supabase) {
+      broadcastRealtimeChange(supabase, 'stayflow_live_sync', action, data);
+    }
+  };
 
   // Real-time Initialization and Cloud / Server Hydration
   useEffect(() => {
@@ -169,104 +253,63 @@ export default function App() {
 
     async function initDataHydration() {
       let cloudSuccess = false;
+      let fetchedCloudData: Awaited<ReturnType<typeof fetchAllFromSupabase>> = null;
 
-      // 1. Try fetching from Supabase Cloud if configured
-      if (isSupabaseConfigured() && !isInitialCloudFetched.current) {
-        isInitialCloudFetched.current = true;
-        try {
-          const cloudData = await fetchAllFromSupabase();
-          if (cloudData && isMounted) {
-            const hasRooms = Array.isArray(cloudData.rooms) && cloudData.rooms.length > 0;
-            const hasTenants = Array.isArray(cloudData.tenants) && cloudData.tenants.length > 0;
-            
-            if (cloudData.property && cloudData.property.name) {
-              setProperty(cloudData.property);
-              safeStorage.setItem('stayflow_property', cloudData.property);
-            }
+      // 1. Fetch from Supabase Cloud and Server in parallel
+      const [cloudRes, serverRes] = await Promise.all([
+        (isSupabaseConfigured() && !isInitialCloudFetched.current)
+          ? (isInitialCloudFetched.current = true, fetchAllFromSupabase().catch((err) => {
+              console.warn('Initial Supabase sync error (will fallback to server sync):', err);
+              return null;
+            }))
+          : Promise.resolve(null),
+        fetchServerState().catch(() => null),
+      ]);
 
-            if (cloudData.utilityConfig) {
-              setUtilityConfig(cloudData.utilityConfig);
-              safeStorage.setItem('stayflow_utility_config', cloudData.utilityConfig);
-            }
+      if (!isMounted) return;
 
-            if (hasRooms) {
-              setRooms(cloudData.rooms!);
-              safeStorage.setItem('stayflow_rooms', cloudData.rooms!);
-            }
-
-            if (hasTenants) {
-              setTenants(cloudData.tenants!);
-              safeStorage.setItem('stayflow_tenants', cloudData.tenants!);
-            }
-
-            if (Array.isArray(cloudData.bookings)) {
-              setBookings(cloudData.bookings);
-              safeStorage.setItem('stayflow_bookings', cloudData.bookings);
-            }
-
-            if (Array.isArray(cloudData.bills)) {
-              setBills(cloudData.bills);
-              safeStorage.setItem('stayflow_bills', cloudData.bills);
-            }
-
-            cloudSuccess = Boolean(hasRooms || hasTenants || cloudData.property);
-            if (cloudSuccess) {
-              lastLocalSaveTimestamp.current = Date.now();
-            }
-          }
-        } catch (err) {
-          console.warn('Initial Supabase sync error (will fallback to server sync):', err);
-        }
+      fetchedCloudData = cloudRes;
+      if (serverRes && typeof serverRes.version === 'number') {
+        lastServerVersionRef.current = Math.max(lastServerVersionRef.current, serverRes.version);
       }
 
-      // 2. Server-side State Hydration (Reliable fallback if Supabase quota is exceeded or offline)
-      try {
-        const serverData = await fetchServerState();
-        if (serverData && isMounted) {
-          if (!cloudSuccess) {
-            // Apply server state if cloud was not populated or quota restricted
-            if (serverData.property && serverData.property.name) {
-              setProperty(serverData.property);
-              safeStorage.setItem('stayflow_property', serverData.property);
-            }
-            if (serverData.utilityConfig) {
-              setUtilityConfig(serverData.utilityConfig);
-              safeStorage.setItem('stayflow_utility_config', serverData.utilityConfig);
-            }
-            if (Array.isArray(serverData.rooms) && serverData.rooms.length > 0) {
-              setRooms(serverData.rooms);
-              safeStorage.setItem('stayflow_rooms', serverData.rooms);
-            }
-            if (Array.isArray(serverData.tenants)) {
-              setTenants(serverData.tenants);
-              safeStorage.setItem('stayflow_tenants', serverData.tenants);
-            }
-            if (Array.isArray(serverData.bookings)) {
-              setBookings(serverData.bookings);
-              safeStorage.setItem('stayflow_bookings', serverData.bookings);
-            }
-            if (Array.isArray(serverData.bills)) {
-              setBills(serverData.bills);
-              safeStorage.setItem('stayflow_bills', serverData.bills);
-            }
+      if (fetchedCloudData) {
+        const hasRooms = Array.isArray(fetchedCloudData.rooms) && fetchedCloudData.rooms.length > 0;
+        const hasTenants = Array.isArray(fetchedCloudData.tenants) && fetchedCloudData.tenants.length > 0;
+        cloudSuccess = Boolean(hasRooms || hasTenants || fetchedCloudData.property?.name);
+
+        if (cloudSuccess) {
+          // Preserve server-only property fields (email/wifi) if server already has them
+          if (serverRes?.property && fetchedCloudData.property) {
+            fetchedCloudData.property = {
+              ...fetchedCloudData.property,
+              email: fetchedCloudData.property.email || serverRes.property.email || '',
+              wifiSsid: fetchedCloudData.property.wifiSsid || serverRes.property.wifiSsid || '',
+              wifiPass: fetchedCloudData.property.wifiPass || serverRes.property.wifiPass || '',
+            };
           }
-          lastLocalSaveTimestamp.current = Math.max(Date.now(), serverData.updatedAt || 0);
-        } else if (!serverData && isMounted) {
-          // If server has no state yet, seed current local state to server
+          applyRemoteState(fetchedCloudData);
           lastLocalSaveTimestamp.current = Date.now();
-          saveServerState({
-            property,
-            utilityConfig,
-            rooms,
-            tenants,
-            bookings,
-            bills,
-            updatedAt: lastLocalSaveTimestamp.current,
-          });
+
+          // Keep Server in sync with authoritative Supabase data if Server was empty
+          if (!serverRes || !Array.isArray(serverRes.rooms) || serverRes.rooms.length === 0) {
+            persistToServer(latestStateRef.current);
+          }
         }
-      } catch (serverErr) {
-        console.warn('Server sync hydration check:', serverErr);
       }
+
+      if (!cloudSuccess) {
+        if (serverRes) {
+          applyRemoteState(serverRes);
+          lastLocalSaveTimestamp.current = Date.now();
+        } else {
+          // Seed server with initial state if neither Cloud nor Server had data
+          lastLocalSaveTimestamp.current = Date.now();
+          persistToServer(latestStateRef.current);
+        }
+      }
+
+      isHydratedRef.current = true;
     }
 
     initDataHydration();
@@ -276,219 +319,257 @@ export default function App() {
     };
   }, []);
 
-  // Debounced auto-save to Server persistence layer
+  // 1. Server-Sent Events (SSE) Instant Multi-Device Sync + Fallback Poll
   useEffect(() => {
-    const timer = setTimeout(() => {
-      const now = Date.now();
-      lastLocalSaveTimestamp.current = now;
-      saveServerState({
-        property,
-        utilityConfig,
-        rooms,
-        tenants,
-        bookings,
-        bills,
-        updatedAt: now,
-      });
-    }, 1500);
+    let isMounted = true;
+    let isPullingServer = false;
 
-    return () => clearTimeout(timer);
-  }, [property, utilityConfig, rooms, tenants, bookings, bills]);
-
-  // Periodic polling for multi-device real-time sync via Server API
-  useEffect(() => {
-    const interval = setInterval(async () => {
+    const pullLatestFromServer = async (expectedVersion?: number) => {
+      if (isPullingServer || !isMounted) return;
+      if (expectedVersion !== undefined && expectedVersion <= lastServerVersionRef.current) return;
+      isPullingServer = true;
       try {
         const sData = await fetchServerState();
-        if (sData && sData.updatedAt && sData.updatedAt > (lastLocalSaveTimestamp.current + 500)) {
-          lastLocalSaveTimestamp.current = sData.updatedAt;
-          if (Array.isArray(sData.rooms)) {
-            setRooms(sData.rooms);
-            safeStorage.setItem('stayflow_rooms', sData.rooms);
-          }
-          if (Array.isArray(sData.tenants)) {
-            setTenants(sData.tenants);
-            safeStorage.setItem('stayflow_tenants', sData.tenants);
-          }
-          if (Array.isArray(sData.bills)) {
-            setBills(sData.bills);
-            safeStorage.setItem('stayflow_bills', sData.bills);
-          }
-          if (Array.isArray(sData.bookings)) {
-            setBookings(sData.bookings);
-            safeStorage.setItem('stayflow_bookings', sData.bookings);
-          }
-          if (sData.property) {
-            setProperty(sData.property);
-            safeStorage.setItem('stayflow_property', sData.property);
-          }
-          if (sData.utilityConfig) {
-            setUtilityConfig(sData.utilityConfig);
-            safeStorage.setItem('stayflow_utility_config', sData.utilityConfig);
-          }
+        if (!isMounted || !sData) return;
+        const serverVer = typeof sData.version === 'number' ? sData.version : 0;
+        if (serverVer > lastServerVersionRef.current && sData.senderId !== CLIENT_SESSION_ID) {
+          lastServerVersionRef.current = serverVer;
+          applyRemoteState(sData);
+        } else if (serverVer > lastServerVersionRef.current) {
+          lastServerVersionRef.current = serverVer;
         }
       } catch {
         // Silent
+      } finally {
+        isPullingServer = false;
       }
-    }, 5000);
+    };
 
-    return () => clearInterval(interval);
+    const unsubscribeSse = subscribeToServerSync(
+      (evt) => {
+        if (!isMounted) return;
+        if (evt.version > lastServerVersionRef.current) {
+          if (evt.senderId && evt.senderId === CLIENT_SESSION_ID) {
+            lastServerVersionRef.current = evt.version;
+            return;
+          }
+          pullLatestFromServer(evt.version);
+        }
+      },
+      (connected) => {
+        if (isMounted) setIsServerSseLive(connected);
+      }
+    );
+
+    // Lightweight safety check every 15s (using monotonic server version — zero clock skew)
+    const fallbackPoll = setInterval(() => {
+      pullLatestFromServer();
+    }, 15000);
+
+    // Instant re-sync when switching back to tab or unlocking mobile screen
+    const handleVisibilityOrFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      pullLatestFromServer();
+      if (isSupabaseConfigured() && Date.now() - lastLocalSaveTimestamp.current > 2500) {
+        fetchAllFromSupabase().then((cloudData) => {
+          if (cloudData && isMounted && Date.now() - lastLocalSaveTimestamp.current > 2500) {
+            applyRemoteState(cloudData);
+          }
+        }).catch(() => {});
+      }
+    };
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    window.addEventListener('online', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    return () => {
+      isMounted = false;
+      unsubscribeSse();
+      clearInterval(fallbackPoll);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      window.removeEventListener('online', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
   }, []);
 
-  // Supabase Real-Time Broadcast & Postgres Changes Channels (if configured)
+  // 2. Supabase Real-Time Broadcast & Postgres Changes Channels (cross-origin / mobile sync)
   useEffect(() => {
     const supabase = getSupabase();
-    if (supabase) {
-      const channel = supabase.channel('stayflow_live_sync', {
-        config: {
-          broadcast: { self: false },
-        },
+    if (!supabase) return;
+
+    let cloudRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleCloudRefresh = () => {
+      if (Date.now() - lastLocalSaveTimestamp.current < 2500) return;
+      if (cloudRefreshTimer) clearTimeout(cloudRefreshTimer);
+      cloudRefreshTimer = setTimeout(() => {
+        if (Date.now() - lastLocalSaveTimestamp.current < 2500) return;
+        fetchAllFromSupabase().then((cloudData) => {
+          if (cloudData) {
+            applyRemoteState(cloudData);
+            // Mirror latest cloud state to local server without echoing back
+            persistToServer(latestStateRef.current);
+          }
+        }).catch(() => {});
+      }, 250);
+    };
+
+    const channel = supabase.channel('stayflow_live_sync', {
+      config: {
+        broadcast: { self: false },
+      },
+    });
+
+    channel
+      .on('broadcast', { event: 'STATE_CHANGED' }, ({ payload }: { payload: RealtimeSyncPayload }) => {
+        if (!payload || payload.senderId === CLIENT_SESSION_ID) return;
+
+        if (payload.action === 'REFRESH_FROM_CLOUD') {
+          fetchAllFromSupabase().then((cloudData) => {
+            if (cloudData) {
+              applyRemoteState(cloudData);
+              persistToServer(latestStateRef.current);
+            }
+          }).catch(() => {});
+          return;
+        }
+
+        if (payload.action === 'ROOMS_UPDATE' && Array.isArray(payload.data)) {
+          applyRemoteState({ rooms: payload.data });
+        } else if (payload.action === 'BILLS_UPDATE' && Array.isArray(payload.data)) {
+          applyRemoteState({ bills: payload.data });
+        } else if (payload.action === 'BOOKINGS_UPDATE' && Array.isArray(payload.data)) {
+          applyRemoteState({ bookings: payload.data });
+        } else if (payload.action === 'TENANTS_UPDATE' && Array.isArray(payload.data)) {
+          applyRemoteState({ tenants: payload.data });
+        } else if (payload.action === 'PROPERTY_UPDATE' && payload.data) {
+          applyRemoteState({ property: payload.data });
+        } else if (payload.action === 'CONFIG_UPDATE' && payload.data) {
+          applyRemoteState({ utilityConfig: payload.data });
+        } else if (payload.action === 'FULL_SYNC' && payload.data) {
+          applyRemoteState(payload.data);
+        }
+        persistToServer(latestStateRef.current);
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'utility_config' }, (payload: any) => {
+        if (Date.now() - lastLocalSaveTimestamp.current < 2500) return;
+        if (payload.new) {
+          const c = payload.new;
+          const updated: UtilityRateConfig = {
+            waterRatePerUnit: Number(c.water_rate ?? c.water_rate_per_unit ?? 18),
+            waterBillingType: c.water_calculation_type || c.water_billing_type || 'unit',
+            waterFlatRate: Number(c.water_flat_rate ?? 100),
+            waterPerPersonRate: Number(c.water_per_person_rate ?? 100),
+            elecRatePerUnit: Number(c.elec_rate ?? c.elec_rate_per_unit ?? 8),
+            commonFeeMonthly: Number(c.common_fee ?? c.common_fee_monthly ?? 300),
+            internetFeeMonthly: Number(c.internet_fee ?? c.internet_fee_monthly ?? 200),
+            trashFeeMonthly: Number(c.trash_fee ?? c.trash_fee_monthly ?? 40),
+            parkingFeeMonthly: Number(c.parking_fee ?? c.parking_fee_monthly ?? 300),
+            minWaterCharge: Number(c.min_water_charge ?? 0),
+            minElecCharge: Number(c.min_elec_charge ?? 0),
+          };
+          applyRemoteState({ utilityConfig: updated });
+        }
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'property_profile' }, (payload: any) => {
+        if (Date.now() - lastLocalSaveTimestamp.current < 2500) return;
+        if (payload.new) {
+          const p = payload.new;
+          const updated: PropertyProfile = {
+            name: p.name || '',
+            nameEn: p.name_en || '',
+            tagline: p.notes || p.tagline || '',
+            address: p.address || '',
+            phone: p.phone || '',
+            email: p.email || '',
+            taxId: p.tax_id || '',
+            bankName: p.bank_name || '',
+            bankAccount: p.bank_account || '',
+            bankAccountName: p.bank_account_name || '',
+            promptPayId: p.prompt_pay_id || '',
+            promptPayName: p.prompt_pay_name || '',
+            lineId: p.line_id || '',
+            wifiSsid: p.wifi_ssid || '',
+            wifiPass: p.wifi_pass || '',
+          };
+          applyRemoteState({ property: updated });
+        }
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'rooms' }, scheduleCloudRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'tenants' }, scheduleCloudRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'bookings' }, scheduleCloudRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'utility_bills' }, scheduleCloudRefresh)
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          setIsSupabaseLive(true);
+          setActiveRealtimeChannel(channel);
+        } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR') {
+          setIsSupabaseLive(false);
+          setActiveRealtimeChannel(null);
+        }
       });
 
-      channel
-        .on('broadcast', { event: 'STATE_CHANGED' }, ({ payload }: { payload: RealtimeSyncPayload }) => {
-          if (!payload || payload.senderId === CLIENT_SESSION_ID) return;
-          
-          if (payload.action === 'ROOMS_UPDATE' && Array.isArray(payload.data)) {
-            setRooms(payload.data);
-            safeStorage.setItem('stayflow_rooms', payload.data);
-          } else if (payload.action === 'BILLS_UPDATE' && Array.isArray(payload.data)) {
-            setBills(payload.data);
-            safeStorage.setItem('stayflow_bills', payload.data);
-          } else if (payload.action === 'BOOKINGS_UPDATE' && Array.isArray(payload.data)) {
-            setBookings(payload.data);
-            safeStorage.setItem('stayflow_bookings', payload.data);
-          } else if (payload.action === 'TENANTS_UPDATE' && Array.isArray(payload.data)) {
-            setTenants(payload.data);
-            safeStorage.setItem('stayflow_tenants', payload.data);
-          } else if (payload.action === 'PROPERTY_UPDATE' && payload.data) {
-            setProperty(payload.data);
-            safeStorage.setItem('stayflow_property', payload.data);
-          } else if (payload.action === 'CONFIG_UPDATE' && payload.data) {
-            setUtilityConfig(payload.data);
-            safeStorage.setItem('stayflow_utility_config', payload.data);
-          } else if (payload.action === 'FULL_SYNC' && payload.data) {
-            if (payload.data.rooms) { setRooms(payload.data.rooms); safeStorage.setItem('stayflow_rooms', payload.data.rooms); }
-            if (payload.data.bills) { setBills(payload.data.bills); safeStorage.setItem('stayflow_bills', payload.data.bills); }
-            if (payload.data.bookings) { setBookings(payload.data.bookings); safeStorage.setItem('stayflow_bookings', payload.data.bookings); }
-            if (payload.data.tenants) { setTenants(payload.data.tenants); safeStorage.setItem('stayflow_tenants', payload.data.tenants); }
-            if (payload.data.property) { setProperty(payload.data.property); safeStorage.setItem('stayflow_property', payload.data.property); }
-            if (payload.data.utilityConfig) { setUtilityConfig(payload.data.utilityConfig); safeStorage.setItem('stayflow_utility_config', payload.data.utilityConfig); }
-          }
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'utility_config' }, (payload: any) => {
-          if (payload.new) {
-            const c = payload.new;
-            const updated: UtilityRateConfig = {
-              waterRatePerUnit: Number(c.water_rate ?? c.water_rate_per_unit ?? 18),
-              waterBillingType: c.water_calculation_type || c.water_billing_type || 'unit',
-              waterFlatRate: Number(c.water_flat_rate ?? 100),
-              waterPerPersonRate: Number(c.water_per_person_rate ?? 100),
-              elecRatePerUnit: Number(c.elec_rate ?? c.elec_rate_per_unit ?? 8),
-              commonFeeMonthly: Number(c.common_fee ?? c.common_fee_monthly ?? 300),
-              internetFeeMonthly: Number(c.internet_fee ?? c.internet_fee_monthly ?? 200),
-              trashFeeMonthly: Number(c.trash_fee ?? c.trash_fee_monthly ?? 40),
-              parkingFeeMonthly: Number(c.parking_fee ?? c.parking_fee_monthly ?? 300),
-              minWaterCharge: Number(c.min_water_charge ?? 0),
-              minElecCharge: Number(c.min_elec_charge ?? 0),
-            };
-            setUtilityConfig(updated);
-            safeStorage.setItem('stayflow_utility_config', updated);
-          }
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'property_profile' }, (payload: any) => {
-          if (payload.new) {
-            const p = payload.new;
-            const updated: PropertyProfile = {
-              name: p.name || '',
-              nameEn: p.name_en || '',
-              tagline: p.notes || p.tagline || '',
-              address: p.address || '',
-              phone: p.phone || '',
-              email: p.email || '',
-              taxId: p.tax_id || '',
-              bankName: p.bank_name || '',
-              bankAccount: p.bank_account || '',
-              bankAccountName: p.bank_account_name || '',
-              promptPayId: p.prompt_pay_id || '',
-              promptPayName: p.prompt_pay_name || '',
-              lineId: p.line_id || '',
-              wifiSsid: p.wifi_ssid || '',
-              wifiPass: p.wifi_pass || '',
-            };
-            setProperty(updated);
-            safeStorage.setItem('stayflow_property', updated);
-          }
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'rooms' }, () => {
-          if (Date.now() - lastLocalSaveTimestamp.current < 3000) return;
-          fetchAllFromSupabase().then(cloudData => {
-            if (cloudData?.rooms && cloudData.rooms.length > 0) {
-              setRooms(cloudData.rooms);
-              safeStorage.setItem('stayflow_rooms', cloudData.rooms);
-            }
-          });
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'tenants' }, () => {
-          if (Date.now() - lastLocalSaveTimestamp.current < 3000) return;
-          fetchAllFromSupabase().then(cloudData => {
-            if (cloudData?.tenants) {
-              setTenants(cloudData.tenants);
-              safeStorage.setItem('stayflow_tenants', cloudData.tenants);
-            }
-          });
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'bookings' }, () => {
-          if (Date.now() - lastLocalSaveTimestamp.current < 3000) return;
-          fetchAllFromSupabase().then(cloudData => {
-            if (cloudData?.bookings) {
-              setBookings(cloudData.bookings);
-              safeStorage.setItem('stayflow_bookings', cloudData.bookings);
-            }
-          });
-        })
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'utility_bills' }, () => {
-          if (Date.now() - lastLocalSaveTimestamp.current < 3000) return;
-          fetchAllFromSupabase().then(cloudData => {
-            if (cloudData?.bills) {
-              setBills(cloudData.bills);
-              safeStorage.setItem('stayflow_bills', cloudData.bills);
-            }
-          });
-        })
-        .subscribe((status) => {
-          if (status === 'SUBSCRIBED') {
-            setIsRealtimeConnected(true);
-          } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR') {
-            setIsRealtimeConnected(false);
-          }
-        });
-
-      return () => {
-        supabase.removeChannel(channel);
-      };
-    }
+    return () => {
+      if (cloudRefreshTimer) clearTimeout(cloudRefreshTimer);
+      setActiveRealtimeChannel(null);
+      supabase.removeChannel(channel);
+    };
   }, []);
 
-  // Helper to broadcast changes to other devices
-  const notifyRealtimeChange = (action: RealtimeSyncPayload['action'], data: any) => {
-    const supabase = getSupabase();
-    if (supabase) {
-      broadcastRealtimeChange(supabase, 'stayflow_live_sync', action, data);
+  // Unified local state commit helper (eliminates stale closures & keeps all sync layers aligned)
+  const commitLocalMutation = (
+    partial: Partial<typeof latestStateRef.current>,
+    broadcasts?: Array<{ action: RealtimeSyncPayload['action']; data: any }>
+  ) => {
+    const now = Date.now();
+    lastLocalSaveTimestamp.current = now;
+    const nextSnapshot = {
+      ...latestStateRef.current,
+      ...partial,
+    };
+    latestStateRef.current = nextSnapshot;
+
+    if (partial.property !== undefined) {
+      setProperty(partial.property);
+      safeStorage.setItem('stayflow_property', partial.property);
+    }
+    if (partial.utilityConfig !== undefined) {
+      setUtilityConfig(partial.utilityConfig);
+      safeStorage.setItem('stayflow_utility_config', partial.utilityConfig);
+    }
+    if (partial.rooms !== undefined) {
+      setRooms(partial.rooms);
+      safeStorage.setItem('stayflow_rooms', partial.rooms);
+    }
+    if (partial.tenants !== undefined) {
+      setTenants(partial.tenants);
+      safeStorage.setItem('stayflow_tenants', partial.tenants);
+    }
+    if (partial.bookings !== undefined) {
+      setBookings(partial.bookings);
+      safeStorage.setItem('stayflow_bookings', partial.bookings);
+    }
+    if (partial.bills !== undefined) {
+      setBills(partial.bills);
+      safeStorage.setItem('stayflow_bills', partial.bills);
+    }
+
+    persistToServer(nextSnapshot);
+    if (broadcasts) {
+      broadcasts.forEach(b => notifyRealtimeChange(b.action, b.data));
     }
   };
 
   // Handlers for Room updates
   const handleUpdateRoomStatus = (roomId: string, newStatus: RoomStatus) => {
-    const now = Date.now();
-    lastLocalSaveTimestamp.current = now;
-    const updated = rooms.map(r => {
+    const curr = latestStateRef.current;
+    const updated = curr.rooms.map(r => {
       if (r.id === roomId) {
         if (newStatus === 'available' || newStatus === 'cleaning' || newStatus === 'maintenance') {
           return { ...r, status: newStatus, currentTenant: undefined };
         }
         if (newStatus === 'occupied' && !r.currentTenant) {
-          const occ = getRoomOccupant(r, tenants, bookings);
+          const occ = getRoomOccupant(r, curr.tenants, curr.bookings);
           return {
             ...r,
             status: newStatus,
@@ -511,27 +592,15 @@ export default function App() {
       }
       return r;
     });
-    setRooms(updated);
-    safeStorage.setItem('stayflow_rooms', updated);
-    saveServerState({
-      property,
-      utilityConfig,
-      rooms: updated,
-      tenants,
-      bookings,
-      bills,
-      updatedAt: now,
-    });
-    notifyRealtimeChange('ROOMS_UPDATE', updated);
+    commitLocalMutation({ rooms: updated }, [{ action: 'ROOMS_UPDATE', data: updated }]);
     saveRoomsToCloud(updated);
   };
 
   const handleUpdateRoom = (updatedRoom: Room) => {
-    const now = Date.now();
-    lastLocalSaveTimestamp.current = now;
+    const curr = latestStateRef.current;
     let roomToSave = updatedRoom;
     if (updatedRoom.status === 'occupied' && !updatedRoom.currentTenant) {
-      const occ = getRoomOccupant(updatedRoom, tenants, bookings);
+      const occ = getRoomOccupant(updatedRoom, curr.tenants, curr.bookings);
       if (occ) {
         roomToSave = {
           ...updatedRoom,
@@ -547,136 +616,86 @@ export default function App() {
     } else if (updatedRoom.status !== 'occupied' && updatedRoom.status !== 'reserved' && updatedRoom.currentTenant) {
       roomToSave = { ...updatedRoom, currentTenant: undefined };
     }
-    const updated = rooms.map(r => r.id === roomToSave.id ? roomToSave : r);
-    setRooms(updated);
-    safeStorage.setItem('stayflow_rooms', updated);
-    saveServerState({
-      property,
-      utilityConfig,
-      rooms: updated,
-      tenants,
-      bookings,
-      bills,
-      updatedAt: now,
-    });
-    notifyRealtimeChange('ROOMS_UPDATE', updated);
+    const updated = curr.rooms.map(r => r.id === roomToSave.id ? roomToSave : r);
+    commitLocalMutation({ rooms: updated }, [{ action: 'ROOMS_UPDATE', data: updated }]);
     saveRoomsToCloud(updated);
   };
 
   const handleUpdateRoomMonthlyRate = (roomId: string, newRate: number) => {
-    const now = Date.now();
-    lastLocalSaveTimestamp.current = now;
-    const targetRoom = rooms.find(r => r.id === roomId);
-    const updatedRooms = rooms.map(r => r.id === roomId ? { ...r, monthlyRate: newRate } : r);
-    setRooms(updatedRooms);
-    safeStorage.setItem('stayflow_rooms', updatedRooms);
+    const curr = latestStateRef.current;
+    const targetRoom = curr.rooms.find(r => r.id === roomId);
+    const updatedRooms = curr.rooms.map(r => r.id === roomId ? { ...r, monthlyRate: newRate } : r);
 
-    let updatedTenants = tenants;
+    let updatedTenants = curr.tenants;
     if (targetRoom) {
-      updatedTenants = tenants.map(t => {
+      updatedTenants = curr.tenants.map(t => {
         if (t.roomId === roomId || t.roomNumber === targetRoom.number) {
           return { ...t, monthlyRent: newRate };
         }
         return t;
       });
-      setTenants(updatedTenants);
-      safeStorage.setItem('stayflow_tenants', updatedTenants);
     }
 
-    saveServerState({
-      property,
-      utilityConfig,
-      rooms: updatedRooms,
-      tenants: updatedTenants,
-      bookings,
-      bills,
-      updatedAt: now,
-    });
-    notifyRealtimeChange('ROOMS_UPDATE', updatedRooms);
-    notifyRealtimeChange('TENANTS_UPDATE', updatedTenants);
+    commitLocalMutation(
+      { rooms: updatedRooms, tenants: updatedTenants },
+      [
+        { action: 'ROOMS_UPDATE', data: updatedRooms },
+        ...(targetRoom ? [{ action: 'TENANTS_UPDATE' as const, data: updatedTenants }] : []),
+      ]
+    );
     saveRoomsToCloud(updatedRooms);
-    saveTenantsToCloud(updatedTenants);
+    if (targetRoom) {
+      saveTenantsToCloud(updatedTenants);
+    }
   };
 
   const handleRefreshAllData = async () => {
     try {
+      if (isSupabaseConfigured()) {
+        const cloudData = await fetchAllFromSupabase();
+        if (cloudData) {
+          applyRemoteState(cloudData);
+          persistToServer(latestStateRef.current);
+          return;
+        }
+      }
       const serverData = await fetchServerState();
       if (serverData) {
-        if (serverData.rooms && Array.isArray(serverData.rooms)) {
-          setRooms(serverData.rooms);
-          safeStorage.setItem('stayflow_rooms', serverData.rooms);
+        if (typeof serverData.version === 'number') {
+          lastServerVersionRef.current = Math.max(lastServerVersionRef.current, serverData.version);
         }
-        if (serverData.tenants && Array.isArray(serverData.tenants)) {
-          setTenants(serverData.tenants);
-          safeStorage.setItem('stayflow_tenants', serverData.tenants);
-        }
-        if (serverData.bookings && Array.isArray(serverData.bookings)) {
-          setBookings(serverData.bookings);
-          safeStorage.setItem('stayflow_bookings', serverData.bookings);
-        }
-        if (serverData.bills && Array.isArray(serverData.bills)) {
-          setBills(serverData.bills);
-          safeStorage.setItem('stayflow_bills', serverData.bills);
-        }
+        applyRemoteState(serverData);
       }
     } catch {
       // Local reconcile
     }
-    setRooms(prev => {
-      const reconciled = reconcileRoomsWithOccupants(prev, tenants, bookings);
-      safeStorage.setItem('stayflow_rooms', reconciled);
-      return reconciled;
-    });
+    const curr = latestStateRef.current;
+    const reconciled = reconcileRoomsWithOccupants(curr.rooms, curr.tenants, curr.bookings);
+    latestStateRef.current.rooms = reconciled;
+    setRooms(reconciled);
+    safeStorage.setItem('stayflow_rooms', reconciled);
   };
 
   const handleAddRoom = (newRoom: Room) => {
-    const now = Date.now();
-    lastLocalSaveTimestamp.current = now;
-    const updated = [newRoom, ...rooms];
-    setRooms(updated);
-    safeStorage.setItem('stayflow_rooms', updated);
-    saveServerState({
-      property,
-      utilityConfig,
-      rooms: updated,
-      tenants,
-      bookings,
-      bills,
-      updatedAt: now,
-    });
-    notifyRealtimeChange('ROOMS_UPDATE', updated);
+    const updated = [newRoom, ...latestStateRef.current.rooms];
+    commitLocalMutation({ rooms: updated }, [{ action: 'ROOMS_UPDATE', data: updated }]);
     saveRoomsToCloud(updated);
   };
 
   const handleDeleteRoom = (roomId: string) => {
-    const updatedRooms = rooms.filter(r => r.id !== roomId);
-    const updatedTenants = tenants.filter(t => t.roomId !== roomId);
-    const updatedBills = bills.filter(b => b.roomId !== roomId);
+    const curr = latestStateRef.current;
+    const updatedRooms = curr.rooms.filter(r => r.id !== roomId);
+    const updatedTenants = curr.tenants.filter(t => t.roomId !== roomId);
+    const updatedBills = curr.bills.filter(b => b.roomId !== roomId);
 
-    const now = Date.now();
-    lastLocalSaveTimestamp.current = now;
-
-    setRooms(updatedRooms);
-    setTenants(updatedTenants);
-    setBills(updatedBills);
-
-    safeStorage.setItem('stayflow_rooms', updatedRooms);
-    safeStorage.setItem('stayflow_tenants', updatedTenants);
-    safeStorage.setItem('stayflow_bills', updatedBills);
-
-    saveServerState({
-      property,
-      utilityConfig,
-      rooms: updatedRooms,
-      tenants: updatedTenants,
-      bookings,
-      bills: updatedBills,
-      updatedAt: now,
-    });
-
-    notifyRealtimeChange('ROOMS_UPDATE', updatedRooms);
-    notifyRealtimeChange('TENANTS_UPDATE', updatedTenants);
-    notifyRealtimeChange('BILLS_UPDATE', updatedBills);
+    commitLocalMutation(
+      { rooms: updatedRooms, tenants: updatedTenants, bills: updatedBills },
+      [
+        { action: 'ROOMS_UPDATE', data: updatedRooms },
+        { action: 'TENANTS_UPDATE', data: updatedTenants },
+        { action: 'BILLS_UPDATE', data: updatedBills },
+      ]
+    );
 
     deleteRoomFromCloud(roomId);
     saveTenantsToCloud(updatedTenants);
@@ -685,9 +704,7 @@ export default function App() {
 
   // Handlers for Meter update
   const handleUpdateRoomMeters = (roomId: string, newWater: number, newElec: number) => {
-    const now = Date.now();
-    lastLocalSaveTimestamp.current = now;
-    const updated = rooms.map(r => {
+    const updated = latestStateRef.current.rooms.map(r => {
       if (r.id === roomId) {
         return {
           ...r,
@@ -700,178 +717,87 @@ export default function App() {
       }
       return r;
     });
-    setRooms(updated);
-    safeStorage.setItem('stayflow_rooms', updated);
-    saveServerState({
-      property,
-      utilityConfig,
-      rooms: updated,
-      tenants,
-      bookings,
-      bills,
-      updatedAt: now,
-    });
-    notifyRealtimeChange('ROOMS_UPDATE', updated);
+    commitLocalMutation({ rooms: updated }, [{ action: 'ROOMS_UPDATE', data: updated }]);
     saveRoomsToCloud(updated);
   };
 
   // Handlers for Bills
   const handleGenerateBill = (newBill: UtilityBill) => {
-    const now = Date.now();
-    lastLocalSaveTimestamp.current = now;
-    const existingIdx = bills.findIndex(b => b.id === newBill.id);
+    const currBills = latestStateRef.current.bills;
+    const existingIdx = currBills.findIndex(b => b.id === newBill.id);
     let updated: UtilityBill[];
     if (existingIdx >= 0) {
-      updated = [...bills];
+      updated = [...currBills];
       updated[existingIdx] = newBill;
     } else {
-      updated = [newBill, ...bills];
+      updated = [newBill, ...currBills];
     }
-    setBills(updated);
-    safeStorage.setItem('stayflow_bills', updated);
-    saveServerState({
-      property,
-      utilityConfig,
-      rooms,
-      tenants,
-      bookings,
-      bills: updated,
-      updatedAt: now,
-    });
-    notifyRealtimeChange('BILLS_UPDATE', updated);
+    commitLocalMutation({ bills: updated }, [{ action: 'BILLS_UPDATE', data: updated }]);
     saveBillsToCloud(updated);
   };
 
   const handleDeleteBill = (billId: string) => {
-    const updated = bills.filter(b => b.id !== billId);
-    const now = Date.now();
-    lastLocalSaveTimestamp.current = now;
-
-    setBills(updated);
-    safeStorage.setItem('stayflow_bills', updated);
-
-    saveServerState({
-      property,
-      utilityConfig,
-      rooms,
-      tenants,
-      bookings,
-      bills: updated,
-      updatedAt: now,
-    });
-    deleteBillFromServer(billId);
-
-    notifyRealtimeChange('BILLS_UPDATE', updated);
+    const updated = latestStateRef.current.bills.filter(b => b.id !== billId);
+    commitLocalMutation({ bills: updated }, [{ action: 'BILLS_UPDATE', data: updated }]);
     deleteBillFromCloud(billId);
   };
 
   const handleClearBills = () => {
-    const deletedIds = bills.map(b => b.id);
-    const now = Date.now();
-    lastLocalSaveTimestamp.current = now;
-
-    setBills([]);
-    safeStorage.setItem('stayflow_bills', []);
-
-    saveServerState({
-      property,
-      utilityConfig,
-      rooms,
-      tenants,
-      bookings,
-      bills: [],
-      updatedAt: now,
-    });
-
-    notifyRealtimeChange('BILLS_UPDATE', []);
+    const deletedIds = latestStateRef.current.bills.map(b => b.id);
+    commitLocalMutation({ bills: [] }, [{ action: 'BILLS_UPDATE', data: [] }]);
     clearBillsFromCloud(deletedIds);
   };
 
   const handleResetMeters = () => {
-    const now = Date.now();
-    lastLocalSaveTimestamp.current = now;
-    const updated = rooms.map(r => ({
+    const updated = latestStateRef.current.rooms.map(r => ({
       ...r,
       previousWaterMeter: 0,
       currentWaterMeter: 0,
       previousElecMeter: 0,
       currentElecMeter: 0,
     }));
-    setRooms(updated);
-    safeStorage.setItem('stayflow_rooms', updated);
-    saveServerState({
-      property,
-      utilityConfig,
-      rooms: updated,
-      tenants,
-      bookings,
-      bills,
-      updatedAt: now,
-    });
-    notifyRealtimeChange('ROOMS_UPDATE', updated);
+    commitLocalMutation({ rooms: updated }, [{ action: 'ROOMS_UPDATE', data: updated }]);
     saveRoomsToCloud(updated);
   };
 
   const handleUpdateProperty = async (newProp: PropertyProfile) => {
-    setProperty(newProp);
-    safeStorage.setItem('stayflow_property', newProp);
-    notifyRealtimeChange('PROPERTY_UPDATE', newProp);
+    commitLocalMutation({ property: newProp }, [{ action: 'PROPERTY_UPDATE', data: newProp }]);
     await savePropertyToCloud(newProp);
   };
 
   const handleUpdateUtilityConfig = async (newConfig: UtilityRateConfig) => {
-    setUtilityConfig(newConfig);
-    safeStorage.setItem('stayflow_utility_config', newConfig);
-    notifyRealtimeChange('CONFIG_UPDATE', newConfig);
+    commitLocalMutation({ utilityConfig: newConfig }, [{ action: 'CONFIG_UPDATE', data: newConfig }]);
     await saveUtilityConfigToCloud(newConfig);
   };
 
   const handleResetDemoData = () => {
-    setProperty(INITIAL_PROPERTY_PROFILE);
-    setUtilityConfig(INITIAL_UTILITY_CONFIG);
-    setRooms(INITIAL_ROOMS);
-    setTenants(INITIAL_TENANTS);
-    setBookings(INITIAL_BOOKINGS);
-    setBills(INITIAL_BILLS);
-    notifyRealtimeChange('FULL_SYNC', {
+    const demoSnapshot = {
       property: INITIAL_PROPERTY_PROFILE,
       utilityConfig: INITIAL_UTILITY_CONFIG,
       rooms: INITIAL_ROOMS,
       tenants: INITIAL_TENANTS,
       bookings: INITIAL_BOOKINGS,
       bills: INITIAL_BILLS,
-    });
-    syncAllToSupabase({
-      property: INITIAL_PROPERTY_PROFILE,
-      utilityConfig: INITIAL_UTILITY_CONFIG,
-      rooms: INITIAL_ROOMS,
-      tenants: INITIAL_TENANTS,
-      bookings: INITIAL_BOOKINGS,
-      bills: INITIAL_BILLS,
-    });
+    };
+    commitLocalMutation(demoSnapshot, [{ action: 'FULL_SYNC', data: demoSnapshot }]);
+    syncAllToSupabase(demoSnapshot);
   };
 
   const handleUpdateBillStatus = (billId: string, status: 'paid' | 'unpaid' | 'partial') => {
-    setBills(prev => {
-      const updated = prev.map(b => b.id === billId ? { 
-        ...b, 
-        paymentStatus: status,
-        paidAmount: status === 'paid' ? b.grandTotal : (status === 'unpaid' ? 0 : b.paidAmount),
-        remainingBalance: status === 'paid' ? 0 : (status === 'unpaid' ? b.grandTotal : b.remainingBalance),
-        paidDate: status === 'paid' ? new Date().toISOString().replace('T', ' ').slice(0, 16) : undefined 
-      } : b);
-      notifyRealtimeChange('BILLS_UPDATE', updated);
-      saveBillsToCloud(updated);
-      return updated;
-    });
+    const updated = latestStateRef.current.bills.map(b => b.id === billId ? { 
+      ...b, 
+      paymentStatus: status,
+      paidAmount: status === 'paid' ? b.grandTotal : (status === 'unpaid' ? 0 : b.paidAmount),
+      remainingBalance: status === 'paid' ? 0 : (status === 'unpaid' ? b.grandTotal : b.remainingBalance),
+      paidDate: status === 'paid' ? new Date().toISOString().replace('T', ' ').slice(0, 16) : undefined 
+    } : b);
+
+    commitLocalMutation({ bills: updated }, [{ action: 'BILLS_UPDATE', data: updated }]);
+    saveBillsToCloud(updated);
 
     if (selectedBillForInvoice && selectedBillForInvoice.id === billId) {
-      setSelectedBillForInvoice(prev => prev ? { 
-        ...prev, 
-        paymentStatus: status,
-        paidAmount: status === 'paid' ? prev.grandTotal : (status === 'unpaid' ? 0 : prev.paidAmount),
-        remainingBalance: status === 'paid' ? 0 : (status === 'unpaid' ? prev.grandTotal : prev.remainingBalance),
-      } : null);
+      const updatedBill = updated.find(b => b.id === billId) || null;
+      setSelectedBillForInvoice(updatedBill);
     }
   };
 
@@ -889,18 +815,16 @@ export default function App() {
       note?: string;
     }
   ) => {
-    setBills(prev => {
-      const updated = prev.map(b => {
-        if (b.id !== billId) return b;
-        return {
-          ...b,
-          ...paymentData,
-        };
-      });
-      notifyRealtimeChange('BILLS_UPDATE', updated);
-      saveBillsToCloud(updated);
-      return updated;
+    const updated = latestStateRef.current.bills.map(b => {
+      if (b.id !== billId) return b;
+      return {
+        ...b,
+        ...paymentData,
+      };
     });
+
+    commitLocalMutation({ bills: updated }, [{ action: 'BILLS_UPDATE', data: updated }]);
+    saveBillsToCloud(updated);
 
     if (selectedBillForInvoice && selectedBillForInvoice.id === billId) {
       setSelectedBillForInvoice(prev => prev ? { ...prev, ...paymentData } : null);
@@ -908,18 +832,16 @@ export default function App() {
   };
 
   const handleUpdateBillContract = (billId: string, contract: LeaseContract) => {
-    setBills(prev => {
-      const updated = prev.map(b => {
-        if (b.id !== billId) return b;
-        return {
-          ...b,
-          attachedContract: contract,
-        };
-      });
-      notifyRealtimeChange('BILLS_UPDATE', updated);
-      saveBillsToCloud(updated);
-      return updated;
+    const updated = latestStateRef.current.bills.map(b => {
+      if (b.id !== billId) return b;
+      return {
+        ...b,
+        attachedContract: contract,
+      };
     });
+
+    commitLocalMutation({ bills: updated }, [{ action: 'BILLS_UPDATE', data: updated }]);
+    saveBillsToCloud(updated);
 
     if (selectedBillForInvoice && selectedBillForInvoice.id === billId) {
       setSelectedBillForInvoice(prev => prev ? { ...prev, attachedContract: contract } : null);
@@ -931,16 +853,11 @@ export default function App() {
     setIsInvoiceModalOpen(true);
   };
 
-  // Handlers for Bookings & Tenants
+  // Handlers for Bookings & Tenants (atomic update across bookings, tenants, and rooms)
   const handleAddBooking = (newBooking: Booking) => {
-    setBookings(prev => {
-      const updatedBookings = [newBooking, ...prev];
-      notifyRealtimeChange('BOOKINGS_UPDATE', updatedBookings);
-      saveBookingsToCloud(updatedBookings);
-      return updatedBookings;
-    });
-    
-    // If it's a monthly booking, also register tenant and set room occupied
+    const curr = latestStateRef.current;
+    const updatedBookings = [newBooking, ...curr.bookings];
+
     if (newBooking.rentalType === 'monthly') {
       const newTenant: Tenant = {
         id: `t-${Date.now()}`,
@@ -959,194 +876,138 @@ export default function App() {
         emergencyPhone: newBooking.phone,
         status: 'active',
       };
-      setTenants(prev => {
-        const updatedTenants = [newTenant, ...prev];
-        notifyRealtimeChange('TENANTS_UPDATE', updatedTenants);
-        saveTenantsToCloud(updatedTenants);
-        return updatedTenants;
-      });
-      handleUpdateRoomStatus(newBooking.roomId, 'occupied');
-      // Update room currentTenant object
-      setRooms(prev => {
-        const updated = prev.map(r => r.id === newBooking.roomId ? {
-          ...r,
-          status: 'occupied' as RoomStatus,
-          currentTenant: {
-            id: newTenant.id,
-            name: newTenant.name,
-            phone: newTenant.phone,
-            rentalType: 'monthly' as const,
-            startDate: newTenant.startDate,
-          }
-        } : r);
-        notifyRealtimeChange('ROOMS_UPDATE', updated);
-        saveRoomsToCloud(updated);
-        return updated;
-      });
+      const updatedTenants = [newTenant, ...curr.tenants];
+      const updatedRooms = curr.rooms.map(r => r.id === newBooking.roomId ? {
+        ...r,
+        status: 'occupied' as RoomStatus,
+        currentTenant: {
+          id: newTenant.id,
+          name: newTenant.name,
+          phone: newTenant.phone,
+          rentalType: 'monthly' as const,
+          startDate: newTenant.startDate,
+        }
+      } : r);
+
+      commitLocalMutation(
+        { bookings: updatedBookings, tenants: updatedTenants, rooms: updatedRooms },
+        [
+          { action: 'BOOKINGS_UPDATE', data: updatedBookings },
+          { action: 'TENANTS_UPDATE', data: updatedTenants },
+          { action: 'ROOMS_UPDATE', data: updatedRooms },
+        ]
+      );
+      saveBookingsToCloud(updatedBookings);
+      saveTenantsToCloud(updatedTenants);
+      saveRoomsToCloud(updatedRooms);
     } else {
-      // Daily booking: mark reserved
-      handleUpdateRoomStatus(newBooking.roomId, 'reserved');
+      const updatedRooms = curr.rooms.map(r => r.id === newBooking.roomId ? {
+        ...r,
+        status: 'reserved' as RoomStatus,
+      } : r);
+
+      commitLocalMutation(
+        { bookings: updatedBookings, rooms: updatedRooms },
+        [
+          { action: 'BOOKINGS_UPDATE', data: updatedBookings },
+          { action: 'ROOMS_UPDATE', data: updatedRooms },
+        ]
+      );
+      saveBookingsToCloud(updatedBookings);
+      saveRoomsToCloud(updatedRooms);
     }
   };
 
   const handleDeleteBooking = (bookingId: string) => {
-    const bookingToDelete = bookings.find(b => b.id === bookingId);
-    const updated = bookings.filter(b => b.id !== bookingId);
+    const curr = latestStateRef.current;
+    const bookingToDelete = curr.bookings.find(b => b.id === bookingId);
+    const updated = curr.bookings.filter(b => b.id !== bookingId);
 
-    const now = Date.now();
-    lastLocalSaveTimestamp.current = now;
-
-    setBookings(updated);
-    safeStorage.setItem('stayflow_bookings', updated);
-
-    // If the room was reserved for this booking, release the reservation if no other active booking
-    let updatedRooms = rooms;
+    let updatedRooms = curr.rooms;
+    let roomChanged = false;
     if (bookingToDelete?.roomId) {
       const remainingForRoom = updated.filter(b => b.roomId === bookingToDelete.roomId);
       if (remainingForRoom.length === 0) {
-        const roomObj = rooms.find(r => r.id === bookingToDelete.roomId);
+        const roomObj = curr.rooms.find(r => r.id === bookingToDelete.roomId);
         if (roomObj && roomObj.status === 'reserved') {
-          updatedRooms = rooms.map(r => r.id === bookingToDelete.roomId ? { ...r, status: 'available' as RoomStatus } : r);
-          setRooms(updatedRooms);
-          safeStorage.setItem('stayflow_rooms', updatedRooms);
-          notifyRealtimeChange('ROOMS_UPDATE', updatedRooms);
-          saveRoomsToCloud(updatedRooms);
+          updatedRooms = curr.rooms.map(r => r.id === bookingToDelete.roomId ? { ...r, status: 'available' as RoomStatus } : r);
+          roomChanged = true;
         }
       }
     }
 
-    // Save to server sync immediately
-    saveServerState({
-      property,
-      utilityConfig,
-      rooms: updatedRooms,
-      tenants,
-      bookings: updated,
-      bills,
-      updatedAt: now,
-    });
-    deleteBookingFromServer(bookingId);
-
-    notifyRealtimeChange('BOOKINGS_UPDATE', updated);
+    commitLocalMutation(
+      { bookings: updated, ...(roomChanged ? { rooms: updatedRooms } : {}) },
+      [
+        { action: 'BOOKINGS_UPDATE', data: updated },
+        ...(roomChanged ? [{ action: 'ROOMS_UPDATE' as const, data: updatedRooms }] : []),
+      ]
+    );
     deleteBookingFromCloud(bookingId);
+    if (roomChanged) {
+      saveRoomsToCloud(updatedRooms);
+    }
   };
 
   const handleClearBookings = (mode: 'all' | 'paid_cancelled') => {
+    const currBookings = latestStateRef.current.bookings;
     let updated: Booking[];
     let deletedIds: string[] = [];
     if (mode === 'all') {
-      deletedIds = bookings.map(b => b.id);
+      deletedIds = currBookings.map(b => b.id);
       updated = [];
     } else {
-      deletedIds = bookings.filter(b => b.paymentStatus !== 'pending').map(b => b.id);
-      updated = bookings.filter(b => b.paymentStatus === 'pending');
+      deletedIds = currBookings.filter(b => b.paymentStatus !== 'pending').map(b => b.id);
+      updated = currBookings.filter(b => b.paymentStatus === 'pending');
     }
 
-    const now = Date.now();
-    lastLocalSaveTimestamp.current = now;
-
-    setBookings(updated);
-    safeStorage.setItem('stayflow_bookings', updated);
-
-    saveServerState({
-      property,
-      utilityConfig,
-      rooms,
-      tenants,
-      bookings: updated,
-      bills,
-      updatedAt: now,
-    });
-    clearBookingsFromServer(mode);
-
-    notifyRealtimeChange('BOOKINGS_UPDATE', updated);
+    commitLocalMutation({ bookings: updated }, [{ action: 'BOOKINGS_UPDATE', data: updated }]);
     clearBookingsFromCloud(deletedIds);
   };
 
   const handleDeleteTenant = (tenantId: string, roomId: string) => {
-    const updatedTenants = tenants.filter(t => t.id !== tenantId);
-    const updatedRooms = rooms.map(r => r.id === roomId ? {
+    const curr = latestStateRef.current;
+    const updatedTenants = curr.tenants.filter(t => t.id !== tenantId);
+    const updatedRooms = curr.rooms.map(r => r.id === roomId ? {
       ...r,
       status: 'available' as RoomStatus,
       currentTenant: undefined,
     } : r);
 
-    const now = Date.now();
-    lastLocalSaveTimestamp.current = now;
-
-    setTenants(updatedTenants);
-    setRooms(updatedRooms);
-    safeStorage.setItem('stayflow_tenants', updatedTenants);
-    safeStorage.setItem('stayflow_rooms', updatedRooms);
-
-    saveServerState({
-      property,
-      utilityConfig,
-      rooms: updatedRooms,
-      tenants: updatedTenants,
-      bookings,
-      bills,
-      updatedAt: now,
-    });
-    deleteTenantFromServer(tenantId);
-
-    notifyRealtimeChange('TENANTS_UPDATE', updatedTenants);
-    notifyRealtimeChange('ROOMS_UPDATE', updatedRooms);
-
+    commitLocalMutation(
+      { tenants: updatedTenants, rooms: updatedRooms },
+      [
+        { action: 'TENANTS_UPDATE', data: updatedTenants },
+        { action: 'ROOMS_UPDATE', data: updatedRooms },
+      ]
+    );
     deleteTenantFromCloud(tenantId);
     saveRoomsToCloud(updatedRooms);
   };
 
   const handleCheckOutTenant = (tenantId: string, roomId: string) => {
-    const updatedTenants = tenants.filter(t => t.id !== tenantId);
-    const updatedRooms = rooms.map(r => r.id === roomId ? {
+    const curr = latestStateRef.current;
+    const updatedTenants = curr.tenants.filter(t => t.id !== tenantId);
+    const updatedRooms = curr.rooms.map(r => r.id === roomId ? {
       ...r,
       status: 'cleaning' as RoomStatus,
       currentTenant: undefined,
     } : r);
 
-    const now = Date.now();
-    lastLocalSaveTimestamp.current = now;
-
-    setTenants(updatedTenants);
-    setRooms(updatedRooms);
-    safeStorage.setItem('stayflow_tenants', updatedTenants);
-    safeStorage.setItem('stayflow_rooms', updatedRooms);
-
-    saveServerState({
-      property,
-      utilityConfig,
-      rooms: updatedRooms,
-      tenants: updatedTenants,
-      bookings,
-      bills,
-      updatedAt: now,
-    });
-    deleteTenantFromServer(tenantId);
-
-    notifyRealtimeChange('TENANTS_UPDATE', updatedTenants);
-    notifyRealtimeChange('ROOMS_UPDATE', updatedRooms);
-
+    commitLocalMutation(
+      { tenants: updatedTenants, rooms: updatedRooms },
+      [
+        { action: 'TENANTS_UPDATE', data: updatedTenants },
+        { action: 'ROOMS_UPDATE', data: updatedRooms },
+      ]
+    );
     deleteTenantFromCloud(tenantId);
     saveRoomsToCloud(updatedRooms);
   };
 
   const handleUpdateBookingStatus = (bookingId: string, status: 'paid' | 'pending' | 'cancelled') => {
-    const now = Date.now();
-    lastLocalSaveTimestamp.current = now;
-    const updated = bookings.map(b => b.id === bookingId ? { ...b, paymentStatus: status } : b);
-    setBookings(updated);
-    safeStorage.setItem('stayflow_bookings', updated);
-    saveServerState({
-      property,
-      utilityConfig,
-      rooms,
-      tenants,
-      bookings: updated,
-      bills,
-      updatedAt: now,
-    });
-    notifyRealtimeChange('BOOKINGS_UPDATE', updated);
+    const updated = latestStateRef.current.bookings.map(b => b.id === bookingId ? { ...b, paymentStatus: status } : b);
+    commitLocalMutation({ bookings: updated }, [{ action: 'BOOKINGS_UPDATE', data: updated }]);
     saveBookingsToCloud(updated);
   };
 
@@ -1158,12 +1019,8 @@ export default function App() {
     bookings?: Booking[];
     bills?: UtilityBill[];
   }) => {
-    if (data.property) setProperty(data.property);
-    if (data.utilityConfig) setUtilityConfig(data.utilityConfig);
-    if (data.rooms) setRooms(data.rooms);
-    if (data.tenants) setTenants(data.tenants);
-    if (data.bookings) setBookings(data.bookings);
-    if (data.bills) setBills(data.bills);
+    applyRemoteState(data);
+    persistToServer(latestStateRef.current);
   };
 
   const pendingBillsCount = bills.filter(b => b.paymentStatus === 'unpaid').length;

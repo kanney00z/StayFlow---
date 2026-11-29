@@ -43,10 +43,15 @@ export const ClientBookingView: React.FC<ClientBookingViewProps> = ({
   const [availabilityFilter, setAvailabilityFilter] = useState<'available' | 'all'>('available');
   
   // Modal states
-  const [selectedRoom, setSelectedRoom] = useState<Room | null>(null);
+  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
+  const selectedRoom = useMemo(
+    () => (selectedRoomId ? rooms.find(r => r.id === selectedRoomId) || null : null),
+    [rooms, selectedRoomId]
+  );
   const [showBookingModal, setShowBookingModal] = useState<boolean>(false);
   const [showConfirmationSlip, setShowConfirmationSlip] = useState<Booking | null>(null);
   const [bookingErrorMessage, setBookingErrorMessage] = useState<string | null>(null);
+  const [roomAlertMessage, setRoomAlertMessage] = useState<string | null>(null);
 
   // Guest booking form
   const [guestName, setGuestName] = useState('');
@@ -167,8 +172,9 @@ export const ClientBookingView: React.FC<ClientBookingViewProps> = ({
   };
 
   const handleOpenBooking = (room: Room) => {
+    setRoomAlertMessage(null);
     if (rentalType === 'daily' && isRoomBookedOrOccupiedMonthly(room)) {
-      alert(`⚠️ ขออภัย: ห้อง ${room.number} มีผู้จองหรือทำสัญญาเช่าแบบรายเดือนแล้ว ไม่สามารถจองแบบรายวันได้`);
+      setRoomAlertMessage(`ขออภัย: ห้อง ${room.number} มีผู้จองหรือทำสัญญาเช่าแบบรายเดือนแล้ว ไม่สามารถจองแบบรายวันได้`);
       return;
     }
 
@@ -184,12 +190,12 @@ export const ClientBookingView: React.FC<ClientBookingViewProps> = ({
     );
 
     if (!available) {
-      alert(`⚠️ ขออภัย: ห้อง ${room.number} ${reason || 'ไม่ว่างในช่วงเวลานี้ ไม่สามารถทำการจองได้'}`);
+      setRoomAlertMessage(`ขออภัย: ห้อง ${room.number} ${reason || 'ไม่ว่างในช่วงเวลานี้ ไม่สามารถทำการจองได้'}`);
       return;
     }
 
     setBookingErrorMessage(null);
-    setSelectedRoom(room);
+    setSelectedRoomId(room.id);
     setShowBookingModal(true);
   };
 
@@ -545,6 +551,23 @@ export const ClientBookingView: React.FC<ClientBookingViewProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Inline availability alert banner (avoids window.alert inside iframes) */}
+        {roomAlertMessage && (
+          <div className="p-3.5 bg-amber-50 border border-amber-200 text-amber-900 text-xs rounded-2xl flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+              <span className="font-semibold">{roomAlertMessage}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setRoomAlertMessage(null)}
+              className="text-amber-700 hover:text-amber-950 font-bold px-2 py-0.5 rounded-lg hover:bg-amber-100 cursor-pointer"
+            >
+              ปิด
+            </button>
+          </div>
+        )}
 
         {/* Room Cards Grid or Empty State */}
         {displayedRooms.length === 0 ? (
