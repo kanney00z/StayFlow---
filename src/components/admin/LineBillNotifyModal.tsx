@@ -48,6 +48,7 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
     isLineIdError?: boolean;
   } | null>(null);
   const [copiedText, setCopiedText] = useState(false);
+  const [copiedQr, setCopiedQr] = useState(false);
   const [botInfo, setBotInfo] = useState<any>(null);
   const [isLoadingBot, setIsLoadingBot] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
@@ -81,6 +82,23 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+  };
+
+  const handleCopyQRImage = async () => {
+    if (!qrDataUrl || !bill) return;
+    try {
+      const resp = await fetch(qrDataUrl);
+      const blob = await resp.blob();
+      if (navigator.clipboard && typeof ClipboardItem !== 'undefined') {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        setCopiedQr(true);
+        setTimeout(() => setCopiedQr(false), 3000);
+        return;
+      }
+    } catch {
+      // Fallback to download if clipboard image write is unsupported
+    }
+    handleDownloadQR();
   };
 
   // Initialize target and load bot info
@@ -597,37 +615,59 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                         </div>
                       </div>
 
-                      {/* PromptPay QR Quick Download & Scan Card */}
+                      {/* PromptPay QR Quick Copy / Download Card */}
                       {property.promptPayId && qrDataUrl && (
-                        <div className="bg-emerald-50/70 border border-emerald-200/90 rounded-xl p-3 flex items-center justify-between gap-3">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <img 
-                              src={qrDataUrl} 
-                              alt="PromptPay QR" 
-                              className="w-12 h-12 bg-white rounded-lg border border-emerald-300 p-0.5 object-contain shrink-0 shadow-xs" 
-                            />
-                            <div className="min-w-0">
-                              <div className="text-xs font-bold text-emerald-950 flex items-center gap-1">
-                                <QrCode className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                                <span className="truncate">QR Code พร้อมเพย์ ฿{formatCurrency(bill.grandTotal)}</span>
-                              </div>
-                              <div className="text-[11px] text-emerald-800 truncate">
-                                ชื่อบัญชี: <strong>{property.promptPayName || property.name}</strong>
-                              </div>
-                              <div className="text-[10px] text-emerald-600">
-                                สแกนจ่ายได้ทุกแอปธนาคาร ระบุยอดอัตโนมัติ
+                        <div className="bg-emerald-50/70 border border-emerald-200/90 rounded-xl p-3 space-y-2.5">
+                          <div className="flex items-center justify-between gap-3">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <img 
+                                src={qrDataUrl} 
+                                alt="PromptPay QR" 
+                                className="w-12 h-12 bg-white rounded-lg border border-emerald-300 p-0.5 object-contain shrink-0 shadow-xs" 
+                              />
+                              <div className="min-w-0">
+                                <div className="text-xs font-bold text-emerald-950 flex items-center gap-1">
+                                  <QrCode className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                                  <span className="truncate">QR Code พร้อมเพย์ ฿{formatCurrency(bill.grandTotal)}</span>
+                                </div>
+                                <div className="text-[11px] text-emerald-800 truncate">
+                                  ชื่อบัญชี: <strong>{property.promptPayName || property.name}</strong>
+                                </div>
+                                <div className="text-[10px] text-emerald-700">
+                                  แนบลิงก์ QR ในข้อความแล้ว • หรือกดคัดลอก/บันทึกรูปส่งเข้าแชท
+                                </div>
                               </div>
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            onClick={handleDownloadQR}
-                            className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-bold text-xs rounded-xl flex items-center gap-1.5 shrink-0 transition-all shadow-xs cursor-pointer"
-                            title="ดาวน์โหลดรูป QR Code เพื่อส่งให้ผู้เช่าใน LINE"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                            <span>บันทึกรูป QR</span>
-                          </button>
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              onClick={handleCopyQRImage}
+                              className="px-3 py-2 bg-white hover:bg-emerald-100/80 border border-emerald-300 text-emerald-800 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-all cursor-pointer"
+                              title="คัดลอกรูป QR Code เพื่อนำไปกดวาง (Ctrl+V) ในแชท LINE"
+                            >
+                              {copiedQr ? (
+                                <>
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                  <span>คัดลอกรูป QR แล้ว!</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3.5 h-3.5" />
+                                  <span>คัดลอกรูป QR (วางในแชท)</span>
+                                </>
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleDownloadQR}
+                              className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-all shadow-xs cursor-pointer"
+                              title="ดาวน์โหลดรูป QR Code เพื่อส่งให้ผู้เช่าใน LINE"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>บันทึกรูป QR</span>
+                            </button>
+                          </div>
                         </div>
                       )}
 

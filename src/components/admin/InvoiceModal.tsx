@@ -17,6 +17,7 @@ import { LineBillNotifyModal } from './LineBillNotifyModal';
 import { BankLogo } from '../ui/BankLogo';
 import { BankSelector } from '../ui/BankSelector';
 import { buildSafeLineShareUrl, getCompactLineShareText } from '../../lib/lineService';
+import { getPromptPayQRImageUrl } from '../../utils/promptpay';
 
 interface InvoiceModalProps {
   bill: UtilityBill | null;
@@ -166,6 +167,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   };
 
   const getLineInvoiceText = () => {
+    const qrUrl = getPromptPayQRImageUrl(property.promptPayId, Number(bill.grandTotal) || 0);
     return `📋 ใบแจ้งหนี้ห้อง ${bill.roomNumber} (${property.name})
 ประจำเดือน: ${bill.monthYear} (บิลลำดับที่ ${billSeqNumber} / ทั้งหมด ${roomBillsCount} บิล)
 ผู้เช่า: ${bill.tenantName} (โทร. ${bill.tenantPhone || '-'})
@@ -179,7 +181,7 @@ ${bill.paidAmount && bill.paidAmount > 0 ? `💵 ชำระแล้ว: ${for
 ------------------------------
 📲 โอนพร้อมเพย์: ${property.promptPayId} (${property.promptPayName})
 🏦 บัญชีธนาคาร: ${property.bankName} ${property.bankAccount} (${property.bankAccountName})
-ขอบคุณครับ/ค่ะ 🙏`;
+${qrUrl ? `📲 สแกน QR Code จ่ายเงิน: ${qrUrl}\n` : ''}ขอบคุณครับ/ค่ะ 🙏`;
   };
 
   const handleCopyLineText = () => {

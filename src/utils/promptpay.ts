@@ -108,3 +108,25 @@ export async function generatePromptPayQRDataUrl(target: string, amount?: number
     },
   });
 }
+
+/**
+ * Returns a short, public PNG QR image URL suitable for sharing in LINE text messages
+ * Uses promptpay.io for 10/13-digit targets (~37 chars) and quickchart.io for 15-digit e-Wallets.
+ */
+export function getPromptPayQRImageUrl(target?: string, amount?: number): string {
+  if (!target) return '';
+  const cleaned = target.replace(/[^0-9]/g, '');
+  if (cleaned.length < 9) return '';
+
+  const numAmount = typeof amount === 'number' && amount > 0 ? amount : 0;
+  if (cleaned.length === 10 || cleaned.length === 13) {
+    const amtPart = numAmount > 0
+      ? `/${Number.isInteger(numAmount) ? numAmount : numAmount.toFixed(2)}`
+      : '';
+    return `https://promptpay.io/${cleaned}${amtPart}.png`;
+  }
+
+  const payload = generatePromptPayPayload(cleaned, numAmount > 0 ? numAmount : undefined);
+  if (!payload) return '';
+  return `https://quickchart.io/qr?size=400&margin=2&format=png&text=${encodeURIComponent(payload)}`;
+}

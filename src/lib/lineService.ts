@@ -1,5 +1,6 @@
 import { UtilityBill, PropertyProfile, LeaseContract } from '../types';
 import { formatCurrency, formatDateThai } from '../utils/formatters';
+import { getPromptPayQRImageUrl } from '../utils/promptpay';
 
 export const DEFAULT_LINE_CHANNEL_ACCESS_TOKEN = 
   'A3MYk1t4yDEYlqdELn6tu3DLHYlFLe4fOTht/6/HFCRB5SAuRl/3xLydLY2ucXjU5LERtRy7GBFjZKO4iydoPP6HQM7FqW+PF0UeMTeRddVYOz1ULrGSjnjieJh9KKvcm+ryfDjouZSEA9/wIwM+IwdB04t89/1O/w1cDnyilFU=';
@@ -507,6 +508,7 @@ export function getLineShareText(
 ): string {
   const isOverdue = bill.paymentStatus === 'overdue';
   const statusEmoji = isOverdue ? '⚠️ [เกินกำหนดชำระ]' : '🔔 [แจ้งเตือนกำหนดชำระเงิน]';
+  const qrImageUrl = getPromptPayQRImageUrl(property.promptPayId, Number(bill.grandTotal) || 0);
 
   return `${statusEmoji}
 📋 ใบแจ้งหนี้ห้อง ${bill.roomNumber} (${property.name})
@@ -523,35 +525,38 @@ ${bill.paidAmount && bill.paidAmount > 0 ? `💵 ชำระแล้ว: ${for
 💳 ช่องทางการชำระเงิน:
 ${property.promptPayId ? `📲 พร้อมเพย์: ${property.promptPayId}\n👤 ชื่อบัญชี: ${property.promptPayName || property.name}` : ''}
 ${property.bankAccount ? `🏦 ธนาคาร: ${property.bankName} ${property.bankAccount}\n👤 ชื่อบัญชี: ${property.bankAccountName || property.promptPayName || property.name}` : ''}
-${property.promptPayId ? `\n📲 สแกน QR Code ชำระเงินได้ผ่านแอปธนาคารทุกแห่ง` : ''}
+${qrImageUrl ? `\n📲 สแกน QR Code จ่ายเงิน: ${qrImageUrl}` : ''}
 ${customNote ? `\n💬 ข้อความเพิ่มเติม: ${customNote}` : ''}
 เมื่อโอนเงินแล้ว กรุณาส่งสลิปแจ้งโอนในแชทนี้ได้เลยครับ/ค่ะ 🙏`;
 }
 
 /**
- * Compact bill summary guaranteed to stay well within LINE's URL limit
+ * Compact bill summary guaranteed to stay well within LINE's URL limit (includes PromptPay QR link)
  */
 export function getCompactLineShareText(
   bill: UtilityBill,
   property: PropertyProfile,
   customNote?: string
 ): string {
+  const qrImageUrl = getPromptPayQRImageUrl(property.promptPayId, Number(bill.grandTotal) || 0);
   const lines = [
-    `🔔 แจ้งบิลห้อง ${bill.roomNumber} (${bill.monthYear})`,
-    `ผู้เช่า: ${bill.tenantName}`,
-    `ค่าเช่า ${formatCurrency(bill.roomRentAmount)} | น้ำ ${formatCurrency(bill.waterAmount)} | ไฟ ${formatCurrency(bill.elecAmount)}`,
+    `🔔 บิลห้อง ${bill.roomNumber} (${bill.monthYear})`,
+    `คุณ${bill.tenantName} | ครบกำหนด ${formatDateThai(bill.dueDate)}`,
+    `เช่า ${formatCurrency(bill.roomRentAmount)} น้ำ ${formatCurrency(bill.waterAmount)} ไฟ ${formatCurrency(bill.elecAmount)}`,
     `💰 ยอดรวม: ${formatCurrency(bill.grandTotal)}`,
-    `📅 กำหนด: ${formatDateThai(bill.dueDate)}`,
   ];
   if (property.promptPayId) {
     lines.push(`📲 พร้อมเพย์: ${property.promptPayId} (${property.promptPayName || property.name})`);
+    if (qrImageUrl) {
+      lines.push(`📲 QR สแกนจ่าย: ${qrImageUrl}`);
+    }
   } else if (property.bankAccount) {
     lines.push(`🏦 ${property.bankName} ${property.bankAccount} (${property.bankAccountName || property.name})`);
   }
   if (customNote && customNote.trim()) {
     lines.push(`💬 ${customNote.trim()}`);
   }
-  lines.push(`โอนแล้วส่งสลิปในแชทนี้ได้เลยครับ 🙏`);
+  lines.push(`ส่งสลิปในแชทนี้ได้เลยครับ 🙏`);
   return lines.join('\n');
 }
 

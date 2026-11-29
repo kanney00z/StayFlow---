@@ -306,7 +306,22 @@ app.post('/api/line/send-bill', async (req: Request, res: Response) => {
     // Build the gorgeous Flex Message Bubble
     const flexMessage = createBillFlexMessage(bill, property, customMessage);
 
-    const messages = [flexMessage];
+    // Also attach a standalone high-res PromptPay QR image message when PromptPay ID is present
+    // so tenants can tap & save the QR image directly in LINE chat
+    const messages: any[] = [flexMessage];
+    const cleanPromptPay = (property?.promptPayId || '').toString().replace(/[^0-9]/g, '');
+    if (cleanPromptPay.length >= 9) {
+      const qrPayload = generatePromptPayPayload(cleanPromptPay, Number(bill.grandTotal) || 0);
+      if (qrPayload) {
+        const qrPreview = `https://quickchart.io/qr?size=400&margin=2&format=png&text=${encodeURIComponent(qrPayload)}`;
+        const qrOriginal = `https://quickchart.io/qr?size=600&margin=3&format=png&text=${encodeURIComponent(qrPayload)}`;
+        messages.push({
+          type: 'image',
+          originalContentUrl: qrOriginal,
+          previewImageUrl: qrPreview
+        });
+      }
+    }
 
     let endpoint = '';
     let payload: any = {};
@@ -590,7 +605,7 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
   const bankAccountName = (property?.bankAccountName || promptPayName || propertyName || '').toString().trim();
   const trimmedNote = (customNote && typeof customNote === 'string') ? customNote.trim() : '';
 
-  // PromptPay QR Code payload & image URL
+  // PromptPay QR Code payload & fast PNG image URL
   const cleanPromptPay = promptPay.replace(/[^0-9]/g, '');
   const hasPromptPayQR = cleanPromptPay.length >= 9;
   let qrImageUrl = '';
@@ -599,8 +614,8 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
     const rawTotal = Number(bill.grandTotal) || 0;
     const qrPayload = generatePromptPayPayload(cleanPromptPay, rawTotal);
     if (qrPayload) {
-      qrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=400x400&margin=10&data=${encodeURIComponent(qrPayload)}`;
-      qrZoomUrl = `https://api.qrserver.com/v1/create-qr-code/?size=600x600&margin=15&data=${encodeURIComponent(qrPayload)}`;
+      qrImageUrl = `https://quickchart.io/qr?size=400&margin=2&format=png&text=${encodeURIComponent(qrPayload)}`;
+      qrZoomUrl = `https://quickchart.io/qr?size=600&margin=3&format=png&text=${encodeURIComponent(qrPayload)}`;
     }
   }
 
