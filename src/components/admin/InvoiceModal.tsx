@@ -18,6 +18,7 @@ import { BankLogo } from '../ui/BankLogo';
 import { BankSelector } from '../ui/BankSelector';
 import { buildSafeLineShareUrl, getCompactLineShareText } from '../../lib/lineService';
 import { getPromptPayQRImageUrl } from '../../utils/promptpay';
+import { generateBillCardImage } from '../../utils/billCardImage';
 
 interface InvoiceModalProps {
   bill: UtilityBill | null;
@@ -60,6 +61,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   const [activeTab, setActiveTab] = useState<'invoice' | 'payment' | 'contract'>('invoice');
   const [showQR, setShowQR] = useState(false);
   const [copiedLine, setCopiedLine] = useState(false);
+  const [copiedCardImg, setCopiedCardImg] = useState(false);
   const [showLineNotifyModal, setShowLineNotifyModal] = useState(false);
   const [isViewerOpen, setIsViewerOpen] = useState(false);
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null);
@@ -207,6 +209,30 @@ ${qrUrl ? `📲 สแกน QR Code จ่ายเงิน: ${qrUrl}\n` : ''}
     const lineUrl = buildSafeLineShareUrl(text, compact);
     const win = window.open(lineUrl, '_blank', 'noopener,noreferrer');
     if (!win || win.closed || typeof win.closed === 'undefined') {
+      setShowLineNotifyModal(true);
+    }
+  };
+
+  const handleCopyBillCardImage = async () => {
+    try {
+      const res = await generateBillCardImage(bill, property);
+      if (navigator.clipboard && typeof ClipboardItem !== 'undefined') {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': res.blob })]);
+        setCopiedCardImg(true);
+        setTimeout(() => setCopiedCardImg(false), 3500);
+        return;
+      }
+      // Fallback: download PNG
+      const link = document.createElement('a');
+      link.href = res.dataUrl;
+      link.download = `Bill_Room_${bill.roomNumber}_${bill.grandTotal}THB.png`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setCopiedCardImg(true);
+      setTimeout(() => setCopiedCardImg(false), 3500);
+    } catch (err) {
+      console.error('Copy bill card image error', err);
       setShowLineNotifyModal(true);
     }
   };
@@ -395,9 +421,19 @@ ${qrUrl ? `📲 สแกน QR Code จ่ายเงิน: ${qrUrl}\n` : ''}
                     <div className="flex items-center rounded-xl bg-emerald-950/40 border border-emerald-500/40 p-0.5">
                       <button
                         type="button"
+                        id="btn-copy-bill-card-image"
+                        onClick={handleCopyBillCardImage}
+                        className="flex items-center gap-1.5 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold transition-all cursor-pointer"
+                        title="คัดลอกรูปการ์ดบิลสวยๆ พร้อม QR Code ไปกดวาง (Ctrl+V) ในแชท LINE"
+                      >
+                        {copiedCardImg ? <Check className="w-3.5 h-3.5 text-white" /> : <ImageIcon className="w-3.5 h-3.5" />}
+                        <span>{copiedCardImg ? 'คัดลอกรูปบิลแล้ว!' : 'คัดลอกรูปบิล+QR'}</span>
+                      </button>
+                      <button
+                        type="button"
                         id="btn-direct-line-share"
                         onClick={handleOpenDirectLineShare}
-                        className="flex items-center gap-1.5 px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 text-emerald-300 rounded-lg text-xs font-semibold transition-all cursor-pointer"
+                        className="flex items-center gap-1.5 px-2.5 py-1.5 hover:bg-slate-700 text-emerald-300 rounded-lg text-xs font-semibold transition-all cursor-pointer"
                         title="เปิดแอป LINE เพื่อเลือกแชทส่งให้ลูกค้าโดยตรง"
                       >
                         <Send className="w-3.5 h-3.5" />
@@ -411,7 +447,7 @@ ${qrUrl ? `📲 สแกน QR Code จ่ายเงิน: ${qrUrl}\n` : ''}
                         title="คัดลอกข้อความสรุปบิลไปวางในแชท"
                       >
                         {copiedLine ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                        <span>{copiedLine ? 'คัดลอกแล้ว!' : 'คัดลอก'}</span>
+                        <span>{copiedLine ? 'คัดลอกแล้ว!' : 'ข้อความ'}</span>
                       </button>
                     </div>
 

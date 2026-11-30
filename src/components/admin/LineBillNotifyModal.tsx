@@ -2,14 +2,15 @@ import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Send, MessageCircle, Copy, Check, ExternalLink, 
-  AlertCircle, AlertTriangle, CheckCircle2, Clock, Sparkles, Building2, 
-  User, CreditCard, ChevronRight, X, Loader2, Share2, Radio, Info, FileText,
-  QrCode, Download
+  AlertCircle, AlertTriangle, CheckCircle2, Clock, Sparkles, 
+  CreditCard, X, Loader2, Share2, Info, FileText,
+  QrCode, Download, Image as ImageIcon
 } from 'lucide-react';
 import { UtilityBill, PropertyProfile } from '../../types';
 import { formatCurrency, formatDateThai } from '../../utils/formatters';
 import { BankLogo } from '../ui/BankLogo';
 import { generatePromptPayQRDataUrl } from '../../utils/promptpay';
+import { generateBillCardImage } from '../../utils/billCardImage';
 import { 
   sendLineBillReminder, 
   getLineShareText, 
@@ -49,6 +50,10 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
   } | null>(null);
   const [copiedText, setCopiedText] = useState(false);
   const [copiedQr, setCopiedQr] = useState(false);
+  const [copiedCardImg, setCopiedCardImg] = useState(false);
+  const [billCardDataUrl, setBillCardDataUrl] = useState<string>('');
+  const [billCardBlob, setBillCardBlob] = useState<Blob | null>(null);
+  const [isRenderingCard, setIsRenderingCard] = useState(false);
   const [botInfo, setBotInfo] = useState<any>(null);
   const [isLoadingBot, setIsLoadingBot] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
@@ -73,6 +78,111 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
       active = false;
     };
   }, [property.promptPayId, bill?.grandTotal]);
+
+  // Render full high-DPI PNG Invoice Card (matching preview with embedded QR code)
+  useEffect(() => {
+    if (!isOpen || !bill) return;
+    let active = true;
+    setIsRenderingCard(true);
+    generateBillCardImage(bill, property, customNote)
+      .then((res) => {
+        if (active) {
+          setBillCardDataUrl(res.dataUrl);
+          setBillCardBlob(res.blob);
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to render bill card image', err);
+        if (active) {
+          setBillCardDataUrl('');
+          setBillCardBlob(null);
+        }
+      })
+      .finally(() => {
+        if (active) setIsRenderingCard(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOpen, bill, property, customNote]);
+
+  const handleDownloadBillCard = () => {
+    if (!billCardDataUrl || !bill) return;
+    const link = document.createElement('a');
+    link.href = billCardDataUrl;
+    link.download = `Bill_Room_${bill.roomNumber}_${bill.grandTotal}THB.png`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const handleCopyBillCardImage = async () => {
+    if (!bill) return;
+    let blobToCopy = billCardBlob;
+    if (!blobToCopy) {
+      try {
+        const res = await generateBillCardImage(bill, property, customNote);
+        blobToCopy = res.blob;
+        setBillCardDataUrl(res.dataUrl);
+        setBillCardBlob(res.blob);
+      } catch {
+        return;
+      }
+    }
+    try {
+      if (navigator.clipboard && typeof ClipboardItem !== 'undefined' && blobToCopy) {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blobToCopy })]);
+        setCopiedCardImg(true);
+        setSendResult({
+          success: true,
+          message: 'คัดลอกรูปการ์ดบิลพร้อม QR Code ลงคลิปบอร์ดแล้ว! เปิดแชท LINE ของผู้เช่าแล้วกดวาง (Ctrl+V / Paste) เพื่อส่งรูปสวยๆ ได้ทันที'
+        });
+        setTimeout(() => setCopiedCardImg(false), 3500);
+        return;
+      }
+    } catch {
+      // Fallback to share / download if ClipboardItem is blocked by browser
+    }
+    handleShareOrDownloadBillCard();
+  };
+
+  const handleShareOrDownloadBillCard = async () => {
+    if (!bill) return;
+    let blobToShare = billCardBlob;
+    if (!blobToShare) {
+      try {
+        const res = await generateBillCardImage(bill, property, customNote);
+        blobToShare = res.blob;
+        setBillCardDataUrl(res.dataUrl);
+        setBillCardBlob(res.blob);
+      } catch {
+        return;
+      }
+    }
+    try {
+      const file = new File([blobToShare], `Bill_Room_${bill.roomNumber}_${bill.grandTotal}THB.png`, {
+        type: 'image/png',
+      });
+      if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          title: `ใบแจ้งหนี้ห้อง ${bill.roomNumber} (${property.name})`,
+          files: [file],
+        });
+        setSendResult({
+          success: true,
+          message: 'เปิดหน้าต่างแชร์รูปการ์ดบิลเรียบร้อยแล้ว เลือกส่งเข้าแอป LINE ได้ทันที!'
+        });
+        return;
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return;
+    }
+    handleDownloadBillCard();
+    setSendResult({
+      success: true,
+      message: `บันทึกรูปการ์ดบิล (Bill_Room_${bill.roomNumber}_${bill.grandTotal}THB.png) แล้ว! ส่งรูปนี้เข้าแชท LINE ให้ผู้เช่าสแกนจ่ายได้เลย`
+    });
+  };
 
   const handleDownloadQR = () => {
     if (!qrDataUrl || !bill) return;
@@ -457,18 +567,26 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                       )}
                     </div>
 
-                    {/* Card Footer Buttons (Simulated LINE Buttons) */}
-                    <div className="p-3 bg-slate-50 border-t border-slate-200 space-y-1.5">
-                      <a
-                        href={shareUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        onClick={handleCopyText}
-                        className="w-full py-2 bg-[#06C755] hover:bg-[#05b34c] text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition-colors cursor-pointer"
+                    {/* Card Footer Buttons (Simulated LINE Buttons + Quick Card Image Copy) */}
+                    <div className="p-3 bg-slate-50 border-t border-slate-200 space-y-2">
+                      <button
+                        type="button"
+                        onClick={handleCopyBillCardImage}
+                        disabled={isRenderingCard}
+                        className="w-full py-2 bg-[#06C755] hover:bg-[#05b34c] text-white rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm transition-colors cursor-pointer disabled:opacity-60"
                       >
-                        <MessageCircle className="w-3.5 h-3.5" />
-                        <span>💬 ส่งสลิปแจ้งโอน / ติดต่อหอพัก</span>
-                      </a>
+                        {copiedCardImg ? (
+                          <>
+                            <Check className="w-3.5 h-3.5" />
+                            <span>คัดลอกรูปการ์ดนี้แล้ว! วางในแชท LINE ได้เลย</span>
+                          </>
+                        ) : (
+                          <>
+                            <ImageIcon className="w-3.5 h-3.5" />
+                            <span>คัดลอกรูปการ์ดนี้ (หน้าตาแบบนี้เลย + QR)</span>
+                          </>
+                        )}
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -522,9 +640,9 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                       }`}
                     >
                       <MessageCircle className="w-4 h-4 text-[#06C755]" />
-                      <span>เปิดแอป LINE / คัดลอก</span>
+                      <span>ส่งรูปการ์ด / แชท LINE</span>
                       <span className="text-[10px] bg-emerald-100 text-emerald-800 px-1.5 py-0.2 rounded font-semibold hidden sm:inline">
-                        ง่ายสุด
+                        แนะนำ
                       </span>
                     </button>
                     <button
@@ -544,135 +662,130 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                     </button>
                   </div>
 
-                  {/* TAB 1: LINE App Share & Copy */}
+                  {/* TAB 1: Beautiful Card Image Copy / Share + Text Fallback */}
                   {activeTab === 'share' && (
                     <motion.div
                       initial={{ opacity: 0, y: 4 }}
                       animate={{ opacity: 1, y: 0 }}
                       className="space-y-3"
                     >
-                      <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3 text-xs text-emerald-900 space-y-1">
-                        <div className="font-bold flex items-center gap-1.5 text-emerald-950">
-                          <CheckCircle2 className="w-4 h-4 text-[#06C755]" />
-                          <span>วิธีที่สะดวกที่สุด (ไม่ต้องใช้ LINE User ID)</span>
+                      {/* Primary Card Image Sending Section */}
+                      <div className="bg-gradient-to-br from-emerald-50 via-teal-50/70 to-white border border-emerald-200 rounded-2xl p-3.5 space-y-3 shadow-xs">
+                        <div className="flex items-start gap-2.5">
+                          <div className="w-8 h-8 rounded-xl bg-[#06C755] text-white flex items-center justify-center shrink-0 shadow-xs">
+                            <ImageIcon className="w-4 h-4" />
+                          </div>
+                          <div>
+                            <div className="text-xs font-bold text-emerald-950">
+                              ส่งเป็นรูปการ์ดบิลสวยๆ พร้อม QR Code (หน้าตาเหมือนตัวอย่างด้านซ้าย)
+                            </div>
+                            <p className="text-[11px] text-emerald-800 leading-relaxed mt-0.5">
+                              กด <strong>"คัดลอกรูปการ์ดบิล"</strong> แล้วกดวาง (Ctrl+V) ในแชท LINE ได้เลย หรือกด <strong>"แชร์ / บันทึกรูป"</strong> บนมือถือ เพื่อส่งเข้า LINE เป็นรูปการ์ดพร้อม QR สแกนจ่ายทันที (ไม่เป็นลิงก์ตัวหนังสือ!)
+                            </p>
+                          </div>
                         </div>
-                        <p className="text-[11px] text-emerald-800 leading-relaxed">
-                          คุณสามารถกด <strong>"คัดลอกข้อความบิล"</strong> แล้วนำไปวาง (Ctrl+V) ในห้องแชท LINE ของผู้เช่าได้ทันที หรือกดปุ่ม <strong>"เปิดแอป LINE"</strong> เพื่อเลือกผู้เช่าส่งได้เลย
-                        </p>
-                      </div>
 
-                      {/* Prominent Action Buttons */}
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        <button
-                          type="button"
-                          onClick={handleCopyText}
-                          className="py-3 px-4 bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 shadow-md shadow-emerald-950/20 transition-all cursor-pointer"
-                        >
-                          {copiedText ? (
-                            <>
-                              <Check className="w-4 h-4 text-white" />
-                              <span>คัดลอกข้อความแล้ว!</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy className="w-4 h-4" />
-                              <span>1. คัดลอกข้อความบิลทันที</span>
-                            </>
-                          )}
-                        </button>
-
-                        <a
-                          href={shareUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          onClick={handleCopyText}
-                          className="py-3 px-4 bg-[#06C755] hover:bg-[#05b34c] active:scale-[0.99] text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 shadow-md shadow-emerald-950/20 transition-all cursor-pointer text-center"
-                        >
-                          <Share2 className="w-4 h-4" />
-                          <span>2. เปิดแอป LINE ส่งผู้เช่า</span>
-                          <ExternalLink className="w-3.5 h-3.5 opacity-80" />
-                        </a>
-                      </div>
-
-                      {/* Formatted Bill Message Box */}
-                      <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2">
-                        <div className="flex items-center justify-between">
-                          <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
-                            <FileText className="w-3.5 h-3.5 text-slate-500" />
-                            <span>ข้อความสรุปใบแจ้งหนี้ที่จะส่ง:</span>
-                          </label>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                           <button
                             type="button"
-                            onClick={handleCopyText}
-                            className="text-[11px] text-emerald-700 hover:text-emerald-800 font-bold flex items-center gap-1 bg-emerald-100/70 hover:bg-emerald-100 px-2 py-1 rounded cursor-pointer transition-colors"
+                            onClick={handleCopyBillCardImage}
+                            disabled={isRenderingCard}
+                            className="py-3 px-3.5 bg-[#06C755] hover:bg-[#05b34c] active:scale-[0.99] text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 shadow-md shadow-emerald-950/15 transition-all cursor-pointer disabled:opacity-60"
                           >
-                            <Copy className="w-3 h-3" />
-                            <span>{copiedText ? 'คัดลอกแล้ว!' : 'คัดลอกทั้งหมด'}</span>
+                            {isRenderingCard ? (
+                              <>
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                                <span>กำลังสร้างรูปการ์ด...</span>
+                              </>
+                            ) : copiedCardImg ? (
+                              <>
+                                <Check className="w-4 h-4" />
+                                <span>คัดลอกรูปการ์ดแล้ว! วางใน LINE ได้เลย</span>
+                              </>
+                            ) : (
+                              <>
+                                <ImageIcon className="w-4 h-4" />
+                                <span>1. คัดลอกรูปการ์ดบิล (วางใน LINE)</span>
+                              </>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={handleShareOrDownloadBillCard}
+                            disabled={isRenderingCard || !billCardDataUrl}
+                            className="py-3 px-3.5 bg-emerald-700 hover:bg-emerald-800 active:scale-[0.99] text-white font-bold rounded-xl text-xs flex items-center justify-center gap-2 shadow-md shadow-emerald-950/15 transition-all cursor-pointer disabled:opacity-60"
+                          >
+                            <Download className="w-4 h-4" />
+                            <span>2. แชร์ / บันทึกรูปการ์ด (.PNG)</span>
                           </button>
                         </div>
-                        <div className="bg-white border border-slate-200 rounded-lg p-2.5 text-[11px] font-sans text-slate-800 leading-relaxed max-h-44 overflow-y-auto whitespace-pre-wrap select-all">
+
+                        {/* Secondary standalone QR image buttons */}
+                        {property.promptPayId && qrDataUrl && (
+                          <div className="pt-2 border-t border-emerald-200/70 flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] text-emerald-900 font-medium flex items-center gap-1">
+                              <QrCode className="w-3.5 h-3.5 text-emerald-700" />
+                              ต้องการเฉพาะรูป QR Code เดี่ยว:
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={handleCopyQRImage}
+                                className="px-2.5 py-1 bg-white hover:bg-emerald-100 border border-emerald-300 text-emerald-800 font-bold text-[11px] rounded-lg flex items-center gap-1 cursor-pointer transition-colors"
+                              >
+                                {copiedQr ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                                <span>{copiedQr ? 'คัดลอก QR แล้ว' : 'คัดลอกรูป QR'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={handleDownloadQR}
+                                className="px-2.5 py-1 bg-white hover:bg-emerald-100 border border-emerald-300 text-emerald-800 font-bold text-[11px] rounded-lg flex items-center gap-1 cursor-pointer transition-colors"
+                              >
+                                <Download className="w-3 h-3" />
+                                <span>โหลดรูป QR</span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Optional Text-Only Fallback (Collapsible/Compact) */}
+                      <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2">
+                        <div className="flex items-center justify-between flex-wrap gap-2">
+                          <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                            <FileText className="w-3.5 h-3.5 text-slate-500" />
+                            <span>ตัวเลือกเสริม: ส่งแบบข้อความตัวอักษร</span>
+                          </label>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={handleCopyText}
+                              className="text-[11px] text-slate-700 hover:text-slate-900 font-bold flex items-center gap-1 bg-white border border-slate-200 hover:bg-slate-100 px-2.5 py-1 rounded-lg cursor-pointer transition-colors"
+                            >
+                              {copiedText ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                              <span>{copiedText ? 'คัดลอกแล้ว!' : 'คัดลอกข้อความ'}</span>
+                            </button>
+                            <a
+                              href={shareUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              onClick={handleCopyText}
+                              className="text-[11px] bg-slate-800 hover:bg-slate-900 text-white font-bold flex items-center gap-1 px-2.5 py-1 rounded-lg cursor-pointer transition-colors"
+                            >
+                              <Share2 className="w-3 h-3" />
+                              <span>เปิด LINE (ส่งข้อความ)</span>
+                              <ExternalLink className="w-2.5 h-2.5 opacity-80" />
+                            </a>
+                          </div>
+                        </div>
+                        <div className="bg-white border border-slate-200 rounded-lg p-2.5 text-[11px] font-sans text-slate-600 leading-relaxed max-h-28 overflow-y-auto whitespace-pre-wrap select-all">
                           {shareText}
                         </div>
                       </div>
 
-                      {/* PromptPay QR Quick Copy / Download Card */}
-                      {property.promptPayId && qrDataUrl && (
-                        <div className="bg-emerald-50/70 border border-emerald-200/90 rounded-xl p-3 space-y-2.5">
-                          <div className="flex items-center justify-between gap-3">
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <img 
-                                src={qrDataUrl} 
-                                alt="PromptPay QR" 
-                                className="w-12 h-12 bg-white rounded-lg border border-emerald-300 p-0.5 object-contain shrink-0 shadow-xs" 
-                              />
-                              <div className="min-w-0">
-                                <div className="text-xs font-bold text-emerald-950 flex items-center gap-1">
-                                  <QrCode className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                                  <span className="truncate">QR Code พร้อมเพย์ ฿{formatCurrency(bill.grandTotal)}</span>
-                                </div>
-                                <div className="text-[11px] text-emerald-800 truncate">
-                                  ชื่อบัญชี: <strong>{property.promptPayName || property.name}</strong>
-                                </div>
-                                <div className="text-[10px] text-emerald-700">
-                                  แนบลิงก์ QR ในข้อความแล้ว • หรือกดคัดลอก/บันทึกรูปส่งเข้าแชท
-                                </div>
-                              </div>
-                            </div>
-                          </div>
-                          <div className="grid grid-cols-2 gap-2">
-                            <button
-                              type="button"
-                              onClick={handleCopyQRImage}
-                              className="px-3 py-2 bg-white hover:bg-emerald-100/80 border border-emerald-300 text-emerald-800 font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-all cursor-pointer"
-                              title="คัดลอกรูป QR Code เพื่อนำไปกดวาง (Ctrl+V) ในแชท LINE"
-                            >
-                              {copiedQr ? (
-                                <>
-                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
-                                  <span>คัดลอกรูป QR แล้ว!</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Copy className="w-3.5 h-3.5" />
-                                  <span>คัดลอกรูป QR (วางในแชท)</span>
-                                </>
-                              )}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={handleDownloadQR}
-                              className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 transition-all shadow-xs cursor-pointer"
-                              title="ดาวน์โหลดรูป QR Code เพื่อส่งให้ผู้เช่าใน LINE"
-                            >
-                              <Download className="w-3.5 h-3.5" />
-                              <span>บันทึกรูป QR</span>
-                            </button>
-                          </div>
-                        </div>
-                      )}
-
                       {/* Helpful Links */}
-                      <div className="flex items-center justify-between text-[11px] text-slate-500 pt-1">
+                      <div className="flex items-center justify-between text-[11px] text-slate-500 pt-0.5">
                         <a
                           href="https://chat.line.biz/"
                           target="_blank"
@@ -682,7 +795,7 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                           <ExternalLink className="w-3 h-3" />
                           <span>เปิดห้องแชท LINE OA (chat.line.biz)</span>
                         </a>
-                        <span>นำข้อความไปวางส่งในแชทได้ทันที</span>
+                        <span>วางรูปการ์ด (Ctrl+V) ในแชท LINE ได้ทันที</span>
                       </div>
                     </motion.div>
                   )}

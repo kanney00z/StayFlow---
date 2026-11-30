@@ -695,8 +695,17 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
   }
 
   const isOverdue = bill.paymentStatus === 'overdue';
-  const headerStatusText = isOverdue ? '⚠️ เกินกำหนดชำระ' : '🔔 ถึงกำหนดชำระแล้ว';
-  const headerStatusColor = isOverdue ? '#DC2626' : '#E11D48';
+  const isPaid = bill.paymentStatus === 'paid';
+  const headerStatusText = isPaid
+    ? '✓ ชำระเรียบร้อย'
+    : isOverdue
+      ? '⚠️ เกินกำหนดชำระ'
+      : '🔔 ถึงกำหนดชำระ';
+  const headerStatusColor = isPaid
+    ? '#10B981'
+    : isOverdue
+      ? '#E11D48'
+      : '#F59E0B';
 
   // Construct item rows
   const itemRows: any[] = [
@@ -849,7 +858,7 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
           },
           {
             type: 'text',
-            text: `ประจำรอบเดือน: ${bill.monthYear || 'ปัจจุบัน'} • เลขที่บิล: ${bill.billNumber || '-'}`,
+            text: `รอบเดือน ${bill.monthYear || 'ปัจจุบัน'} • เลขที่ ${bill.billNumber || '-'}`,
             color: '#94A3B8',
             size: 'xs',
             margin: 'xs'
@@ -880,7 +889,7 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
               },
               {
                 type: 'text',
-                text: `฿ ${grandTotal}`,
+                text: `฿${grandTotal}`,
                 size: 'xxl',
                 weight: 'bold',
                 color: '#0F172A',
@@ -895,7 +904,7 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
                 contents: [
                   {
                     type: 'text',
-                    text: `📅 กำหนดชำระภายใน: ${dueDateStr}`,
+                    text: `🕒 กำหนดชำระภายใน: ${dueDateStr}`,
                     size: 'xs',
                     color: '#DC2626',
                     weight: 'bold'
@@ -916,108 +925,112 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
                 type: 'box',
                 layout: 'horizontal',
                 contents: [
-                  { type: 'text', text: '👤 ผู้เช่า', size: 'xs', color: '#64748B', flex: 3 },
-                  { type: 'text', text: `${tenantName} (ห้อง ${roomNumber})`, size: 'xs', color: '#1E293B', weight: 'bold', flex: 7, align: 'end' }
+                  { type: 'text', text: '👤 ผู้เช่า:', size: 'xs', color: '#64748B', flex: 3 },
+                  { type: 'text', text: tenantName, size: 'xs', color: '#0F172A', weight: 'bold', flex: 7, align: 'end' }
                 ]
               },
               {
                 type: 'box',
                 layout: 'horizontal',
                 contents: [
-                  { type: 'text', text: '📞 เบอร์โทร', size: 'xs', color: '#64748B', flex: 3 },
+                  { type: 'text', text: '📞 เบอร์ติดต่อ:', size: 'xs', color: '#64748B', flex: 3 },
                   { type: 'text', text: bill.tenantPhone || '-', size: 'xs', color: '#1E293B', flex: 7, align: 'end' }
                 ]
               }
             ]
           },
 
-          { type: 'separator', margin: 'md', color: '#E2E8F0' },
-
-          // Breakdown title
-          {
-            type: 'text',
-            text: '📊 รายการค่าน้ำ ค่าไฟ และค่าเช่า',
-            size: 'xs',
-            weight: 'bold',
-            color: '#334155',
-            margin: 'md'
-          },
+          { type: 'separator', margin: 'md', color: '#F1F5F9' },
 
           // Itemized rows
           {
             type: 'box',
             layout: 'vertical',
-            margin: 'sm',
+            margin: 'md',
             spacing: 'xs',
             contents: itemRows
           },
 
-          { type: 'separator', margin: 'md', color: '#E2E8F0' },
-
-          // Payment accounts
+          // Payment accounts (Green box with clean white inner cards matching preview)
           {
             type: 'box',
             layout: 'vertical',
-            margin: 'md',
+            margin: 'lg',
             paddingAll: '12px',
-            backgroundColor: '#F0FDF4',
-            cornerRadius: '10px',
-            borderColor: '#BBF7D0',
+            backgroundColor: '#ECFDF5',
+            cornerRadius: '12px',
+            borderColor: '#A7F3D0',
             borderWidth: '1px',
+            spacing: 'sm',
             contents: [
               {
                 type: 'text',
-                text: '💳 ช่องทางการชำระเงิน',
+                text: '💳 ช่องทางชำระเงิน',
                 size: 'xs',
                 weight: 'bold',
                 color: '#166534'
               },
-              ...(promptPay ? [
-                {
-                  type: 'box',
-                  layout: 'horizontal',
-                  margin: 'xs',
-                  contents: [
-                    { type: 'text', text: '📲 พร้อมเพย์:', size: 'xs', color: '#15803D', flex: 4 },
-                    { type: 'text', text: promptPay, size: 'xs', color: '#0F172A', weight: 'bold', flex: 6, align: 'end' }
-                  ]
-                },
-                {
-                  type: 'box',
-                  layout: 'horizontal',
-                  margin: 'xs',
-                  contents: [
-                    { type: 'text', text: '👤 ชื่อบัญชี:', size: 'xs', color: '#15803D', flex: 4 },
-                    { type: 'text', text: promptPayName, size: 'xs', color: '#0F172A', weight: 'bold', flex: 6, align: 'end', wrap: true }
-                  ]
-                }
-              ] : []),
-              ...(bankName && bankAccount ? [
-                {
-                  type: 'box',
-                  layout: 'horizontal',
-                  margin: promptPay ? 'sm' : 'xs',
-                  contents: [
-                    { type: 'text', text: '🏦 ธนาคาร:', size: 'xs', color: '#15803D', flex: 4 },
-                    { type: 'text', text: `${bankName} ${bankAccount}`, size: 'xs', color: '#0F172A', weight: 'bold', flex: 6, align: 'end', wrap: true }
-                  ]
-                },
-                {
-                  type: 'box',
-                  layout: 'horizontal',
-                  margin: 'xs',
-                  contents: [
-                    { type: 'text', text: '👤 ชื่อบัญชี:', size: 'xs', color: '#15803D', flex: 4 },
-                    { type: 'text', text: bankAccountName, size: 'xs', color: '#0F172A', weight: 'bold', flex: 6, align: 'end', wrap: true }
-                  ]
-                }
-              ] : []),
+              ...(promptPay ? [{
+                type: 'box',
+                layout: 'vertical',
+                backgroundColor: '#FFFFFF',
+                cornerRadius: '8px',
+                borderColor: '#D1FAE5',
+                borderWidth: '1px',
+                paddingAll: '10px',
+                spacing: 'xs',
+                contents: [
+                  {
+                    type: 'box',
+                    layout: 'horizontal',
+                    contents: [
+                      { type: 'text', text: '📲 พร้อมเพย์:', size: 'xs', color: '#15803D', flex: 4 },
+                      { type: 'text', text: promptPay, size: 'xs', color: '#0F172A', weight: 'bold', flex: 6, align: 'end' }
+                    ]
+                  },
+                  {
+                    type: 'box',
+                    layout: 'horizontal',
+                    contents: [
+                      { type: 'text', text: '👤 ชื่อบัญชี:', size: 'xs', color: '#15803D', flex: 4 },
+                      { type: 'text', text: promptPayName, size: 'xs', color: '#1E293B', weight: 'bold', flex: 6, align: 'end', wrap: true }
+                    ]
+                  }
+                ]
+              }] : []),
+              ...(bankName && bankAccount ? [{
+                type: 'box',
+                layout: 'vertical',
+                backgroundColor: '#FFFFFF',
+                cornerRadius: '8px',
+                borderColor: '#D1FAE5',
+                borderWidth: '1px',
+                paddingAll: '10px',
+                spacing: 'xs',
+                contents: [
+                  {
+                    type: 'box',
+                    layout: 'horizontal',
+                    contents: [
+                      { type: 'text', text: '🏦 ธนาคาร:', size: 'xs', color: '#15803D', flex: 4 },
+                      { type: 'text', text: `${bankName} ${bankAccount}`, size: 'xs', color: '#0F172A', weight: 'bold', flex: 6, align: 'end', wrap: true }
+                    ]
+                  },
+                  {
+                    type: 'box',
+                    layout: 'horizontal',
+                    contents: [
+                      { type: 'text', text: '👤 ชื่อบัญชี:', size: 'xs', color: '#15803D', flex: 4 },
+                      { type: 'text', text: bankAccountName, size: 'xs', color: '#1E293B', weight: 'bold', flex: 6, align: 'end', wrap: true }
+                    ]
+                  }
+                ]
+              }] : []),
               ...(!promptPay && !(bankName && bankAccount) ? [{
                 type: 'text',
                 text: '📲 ติดต่อหอพักเพื่อรับเลขที่บัญชีชำระเงิน',
                 size: 'xs',
-                color: '#15803D',
-                margin: 'xs'
+                color: '#15803D'
               }] : [])
             ]
           },
@@ -1030,7 +1043,7 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
               margin: 'md',
               paddingAll: '14px',
               backgroundColor: '#FFFFFF',
-              cornerRadius: '12px',
+              cornerRadius: '14px',
               borderColor: '#CBD5E1',
               borderWidth: '1px',
               alignItems: 'center',
@@ -1044,20 +1057,33 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
                   align: 'center'
                 },
                 {
-                  type: 'text',
-                  text: `ยอดเงิน: ฿${grandTotal} (ระบุยอดให้อัตโนมัติ)`,
-                  size: 'xxs',
-                  color: '#166534',
-                  weight: 'bold',
-                  margin: 'xs',
-                  align: 'center'
+                  type: 'box',
+                  layout: 'vertical',
+                  backgroundColor: '#DCFCE7',
+                  cornerRadius: '20px',
+                  paddingStart: '12px',
+                  paddingEnd: '12px',
+                  paddingTop: '4px',
+                  paddingBottom: '4px',
+                  margin: 'sm',
+                  contents: [
+                    {
+                      type: 'text',
+                      text: `ยอดรวม: ฿${grandTotal} (ระบุยอดให้อัตโนมัติ)`,
+                      size: 'xxs',
+                      color: '#15803D',
+                      weight: 'bold',
+                      align: 'center'
+                    }
+                  ]
                 },
                 {
                   type: 'image',
                   url: qrImageUrl,
-                  size: 'md',
+                  size: 'lg',
                   aspectRatio: '1:1',
                   aspectMode: 'fit',
+                  margin: 'sm',
                   action: {
                     type: 'uri',
                     label: 'เปิดรูป QR',
@@ -1067,16 +1093,16 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
                 {
                   type: 'text',
                   text: `👤 ชื่อบัญชี: ${promptPayName}`,
-                  size: 'xxs',
-                  color: '#334155',
+                  size: 'xs',
+                  color: '#1E293B',
                   weight: 'bold',
                   align: 'center',
-                  margin: 'xs',
+                  margin: 'sm',
                   wrap: true
                 },
                 {
                   type: 'text',
-                  text: 'แตะที่รูปเพื่อดูภาพขยาย / บันทึกภาพไปสแกนในแอปธนาคาร',
+                  text: 'สแกนได้ด้วยแอปธนาคารทุกแห่งในไทย',
                   size: 'xxs',
                   color: '#94A3B8',
                   align: 'center',
