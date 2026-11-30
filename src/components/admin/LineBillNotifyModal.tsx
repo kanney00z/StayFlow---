@@ -14,8 +14,10 @@ import { generateBillCardImage } from '../../utils/billCardImage';
 import { 
   sendLineBillReminder, 
   getLineShareText, 
-  getLineShareUrl,
   fetchLineBotInfo,
+  fetchLineContacts,
+  saveLineContact,
+  LineContact,
   getStoredLineToken,
   DEFAULT_LINE_BOT_BASIC_ID,
   DEFAULT_LINE_BOT_NAME,
@@ -57,6 +59,8 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
   const [botInfo, setBotInfo] = useState<any>(null);
   const [isLoadingBot, setIsLoadingBot] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
+  const [lineContacts, setLineContacts] = useState<LineContact[]>([]);
+  const [copiedWebhook, setCopiedWebhook] = useState(false);
 
   // Generate PromptPay QR Code data URL for instant scanning & saving
   useEffect(() => {
@@ -224,15 +228,22 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                           'Uf8abfa5a3d0c7e8ef445167e555f3cb7';
       setTargetUserId(savedTarget);
 
-      // Load bot status
+      // Load bot status & saved LINE contacts
       setIsLoadingBot(true);
-      fetchLineBotInfo()
-        .then((res) => {
-          if (res.success && res.bot) {
-            setBotInfo(res.bot);
+      Promise.all([
+        fetchLineBotInfo().then((res) => {
+          if (res.success && res.bot) setBotInfo(res.bot);
+        }),
+        fetchLineContacts().then((contacts) => {
+          setLineContacts(contacts);
+          const roomMatch = contacts.find(
+            c => c.roomNumber && c.roomNumber.toLowerCase() === bill.roomNumber.toLowerCase()
+          );
+          if (roomMatch && !localStorage.getItem(`line_uid_${bill.roomNumber}`)) {
+            setTargetUserId(roomMatch.userId);
           }
         })
-        .finally(() => setIsLoadingBot(false));
+      ]).finally(() => setIsLoadingBot(false));
     }
   }, [isOpen, bill?.id, bill?.roomNumber, property.lineNotifyTargetId]);
 
@@ -240,7 +251,7 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
 
   const dueStatus = getBillDueStatus(bill);
   const shareText = getLineShareText(bill, property, customNote);
-  const shareUrl = getLineShareUrl(bill, property, customNote);
+  const webhookUrl = typeof window !== 'undefined' ? `${window.location.origin}/api/line/webhook` : '';
 
   const handleCopyText = () => {
     try {
@@ -260,22 +271,11 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
     }
   };
 
-  const handleOpenLineShare = () => {
-    handleCopyText();
-    try {
-      const win = window.open(shareUrl, '_blank', 'noopener,noreferrer');
-      if (!win) {
-        setSendResult({
-          success: true,
-          message: 'คัดลอกข้อความบิลลงคลิปบอร์ดแล้ว! (เบราว์เซอร์บล็อกหน้าต่างป๊อปอัป กรุณากดปุ่ม "2. เปิดแอป LINE ส่งผู้เช่า" หรือวางข้อความส่งใน LINE ได้เลย)'
-        });
-      }
-    } catch {
-      setSendResult({
-        success: true,
-        message: 'คัดลอกข้อความบิลลงคลิปบอร์ดแล้ว! กรุณานำไปวางส่งในแอป LINE ได้ทันที'
-      });
-    }
+  const handleCopyWebhookUrl = () => {
+    if (!webhookUrl) return;
+    navigator.clipboard.writeText(webhookUrl).catch(() => {});
+    setCopiedWebhook(true);
+    setTimeout(() => setCopiedWebhook(false), 2500);
   };
 
   const handleSendViaBot = async () => {
@@ -312,22 +312,37 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
         if (target) {
           localStorage.setItem('last_line_user_id', target);
           localStorage.setItem(`line_uid_${bill.roomNumber}`, target);
+          if (result.recipientContact) {
+            setLineContacts(prev => {
+              const filtered = prev.filter(c => c.userId !== result.recipientContact!.userId);
+              return [result.recipientContact!, ...filtered];
+            });
+          } else {
+            saveLineContact(target, bill.roomNumber, bill.tenantName).then(r => {
+              if (r.success && r.contact) {
+                setLineContacts(prev => [r.contact!, ...prev.filter(c => c.userId !== r.contact!.userId)]);
+              }
+            });
+          }
         }
+        const recName = result.recipientContact?.displayName
+          ? `${result.recipientContact.displayName} (${target})`
+          : target;
         setSendResult({
           success: true,
           message: isBroadcast 
-            ? 'ส่งแจ้งเตือนแบบ Broadcast ถึงเพื่อนทุกคนใน LINE Official Account เรียบร้อยแล้ว!'
+            ? 'ส่งการ์ด Flex Card สวยๆ พร้อมรูป QR Code แบบ Broadcast ถึงเพื่อนทุกคนใน LINE OA เรียบร้อยแล้ว!'
             : (target 
-                ? `ส่งแจ้งเตือนการ์ด Flex Message ตรงเข้า LINE ผู้รับ (${target}) สำเร็จเรียบร้อยแล้ว!` 
-                : 'ตรวจสอบและส่งผ่าน LINE Bot สำเร็จเรียบร้อย!')
+                ? `ส่งการ์ด Flex Card + รูป QR Code ตรงเข้า LINE คุณ ${recName} สำเร็จเรียบร้อยแล้ว!` 
+                : 'ตรวจสอบโครงสร้างการ์ด LINE Bot สำเร็จเรียบร้อย!')
         });
       } else {
         const rawErr = String(result.details?.message || result.error || '');
-        let userFriendlyMsg = result.error || 'ส่งข้อความไม่สำเร็จ กรุณาลองใหม่อีกครั้ง หรือใช้ปุ่มเปิดส่งในแอป LINE';
+        let userFriendlyMsg = result.error || 'ส่งข้อความไม่สำเร็จ กรุณาลองใหม่อีกครั้ง หรือใช้ปุ่มส่งรูปการ์ดเข้า LINE';
         const isNotUserId = target && (target.startsWith('@') || target.length < 30);
 
         if (isNotUserId && (rawErr.toLowerCase().includes("'to'") || rawErr.includes('The property, \'to\''))) {
-          userFriendlyMsg = `ไอดีผู้รับ "${target || ''}" เป็น LINE ID ค้นหาเพื่อนทั่วไป ไม่ใช่ LINE User ID ของบอท\n\n👉 แนะนำ: ให้สลับไปแท็บ "เปิดแอป LINE / คัดลอกข้อความ" ด้านบน แล้วกดส่งหาผู้เช่าได้ทันทีโดยไม่ต้องใช้ User ID ครับ`;
+          userFriendlyMsg = `ไอดีผู้รับ "${target || ''}" เป็น LINE ID ค้นหาเพื่อนทั่วไป ไม่ใช่ LINE User ID ของบอท\n\n👉 แนะนำ: สลับไปแท็บ "ส่งรูปการ์ด / แชท LINE" ด้านบน แล้วกด "คัดลอกรูปการ์ดบิล" ไปวางส่งในแชทของคุณ ${target.replace(/^@/, '')} ได้ทันทีเลยครับ`;
         }
 
         setSendResult({
@@ -766,20 +781,18 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                               {copiedText ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
                               <span>{copiedText ? 'คัดลอกแล้ว!' : 'คัดลอกข้อความ'}</span>
                             </button>
-                            <a
-                              href={shareUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              onClick={handleCopyText}
-                              className="text-[11px] bg-slate-800 hover:bg-slate-900 text-white font-bold flex items-center gap-1 px-2.5 py-1 rounded-lg cursor-pointer transition-colors"
+                            <button
+                              type="button"
+                              onClick={handleShareOrDownloadBillCard}
+                              disabled={isRenderingCard || !billCardDataUrl}
+                              className="text-[11px] bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1 px-2.5 py-1 rounded-lg cursor-pointer transition-colors disabled:opacity-60"
                             >
                               <Share2 className="w-3 h-3" />
-                              <span>เปิด LINE (ส่งข้อความ)</span>
-                              <ExternalLink className="w-2.5 h-2.5 opacity-80" />
-                            </a>
+                              <span>แชร์รูปการ์ดเข้า LINE</span>
+                            </button>
                           </div>
                         </div>
-                        <div className="bg-white border border-slate-200 rounded-lg p-2.5 text-[11px] font-sans text-slate-600 leading-relaxed max-h-28 overflow-y-auto whitespace-pre-wrap select-all">
+                        <div className="bg-white border border-slate-200 rounded-lg p-2.5 text-[11px] font-sans text-slate-600 leading-relaxed max-h-24 overflow-y-auto whitespace-pre-wrap select-all">
                           {shareText}
                         </div>
                       </div>
@@ -835,9 +848,50 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                         </button>
                       </div>
 
-                      {/* User ID Field if not broadcast */}
+                      {/* User ID Field & Saved Contacts Picker if not broadcast */}
                       {!isBroadcast && (
-                        <div className="space-y-2 bg-slate-50 p-3 rounded-xl border border-slate-200">
+                        <div className="space-y-2.5 bg-slate-50 p-3 rounded-xl border border-slate-200">
+                          {lineContacts.length > 0 && (
+                            <div className="space-y-1.5">
+                              <span className="text-[11px] font-bold text-slate-700 block">
+                                เลือกผู้รับ LINE ที่เคยเชื่อมต่อแล้ว (คลิกเลือกได้เลย):
+                              </span>
+                              <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                                {lineContacts.map((c) => {
+                                  const isSelected = targetUserId.trim() === c.userId;
+                                  return (
+                                    <button
+                                      key={c.userId}
+                                      type="button"
+                                      onClick={() => setTargetUserId(c.userId)}
+                                      className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] transition-all cursor-pointer ${
+                                        isSelected
+                                          ? 'bg-indigo-600 text-white border-indigo-600 font-bold shadow-xs'
+                                          : 'bg-white text-slate-700 border-slate-200 hover:border-indigo-300'
+                                      }`}
+                                    >
+                                      {c.pictureUrl && (
+                                        <img
+                                          src={c.pictureUrl}
+                                          alt=""
+                                          className="w-4 h-4 rounded-full object-cover shrink-0"
+                                        />
+                                      )}
+                                      <span className="truncate max-w-[130px]">{c.displayName}</span>
+                                      {c.roomNumber && (
+                                        <span className={`px-1 rounded text-[10px] ${
+                                          isSelected ? 'bg-indigo-500 text-white' : 'bg-slate-100 text-slate-600'
+                                        }`}>
+                                          ห้อง {c.roomNumber}
+                                        </span>
+                                      )}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
                           <div className="flex items-center justify-between">
                             <label className="text-xs font-bold text-slate-800">
                               LINE User ID ของผู้เช่า:
@@ -846,7 +900,7 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                               <button
                                 type="button"
                                 onClick={() => setTargetUserId('Uf8abfa5a3d0c7e8ef445167e555f3cb7')}
-                                className="text-[10px] text-indigo-600 hover:underline font-semibold"
+                                className="text-[10px] text-indigo-600 hover:underline font-semibold cursor-pointer"
                               >
                                 ใช้รหัส Uf8abfa5...
                               </button>
@@ -879,16 +933,31 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                                 onClick={() => setActiveTab('share')}
                                 className="text-[11px] bg-[#06C755] hover:bg-[#05b34c] text-white font-bold px-3 py-1.5 rounded-lg flex items-center gap-1 cursor-pointer transition-all"
                               >
-                                <Share2 className="w-3.5 h-3.5" />
-                                <span>สลับไปใช้แท็บ "เปิดแอป LINE / คัดลอก" ส่งได้ทันที</span>
+                                <ImageIcon className="w-3.5 h-3.5" />
+                                <span>สลับไปแท็บ "ส่งรูปการ์ด" (วางส่งคนนี้ได้ทันที)</span>
                               </button>
                             </div>
                           )}
 
                           <p className="text-[11px] text-slate-500 flex items-center gap-1">
-                            <Info className="w-3 h-3 text-indigo-500" />
-                            <span>บอทจะส่งการ์ด Flex Message สวยงามตรงเข้าแชทผู้เช่าทันที</span>
+                            <Info className="w-3 h-3 text-indigo-500 shrink-0" />
+                            <span>บอทจะส่งการ์ด Flex Message + รูป QR Code สแกนจ่ายตรงเข้าแชทผู้เช่าทันที (ไม่ต้องกดลิงก์)</span>
                           </p>
+
+                          {webhookUrl && (
+                            <div className="pt-1.5 border-t border-slate-200 flex items-center justify-between gap-2 text-[10px] text-slate-500">
+                              <span className="truncate">
+                                💡 ดึงผู้เช่าที่ทัก LINE OA อัตโนมัติด้วย Webhook:
+                              </span>
+                              <button
+                                type="button"
+                                onClick={handleCopyWebhookUrl}
+                                className="shrink-0 px-2 py-0.5 bg-white hover:bg-slate-100 border border-slate-200 rounded font-semibold text-indigo-600 cursor-pointer"
+                              >
+                                {copiedWebhook ? 'คัดลอก URL แล้ว!' : 'คัดลอก Webhook URL'}
+                              </button>
+                            </div>
+                          )}
                         </div>
                       )}
 
@@ -947,23 +1016,23 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                             type="button"
                             onClick={() => {
                               setActiveTab('share');
-                              handleOpenLineShare();
+                              handleCopyBillCardImage();
                             }}
                             className="px-3 py-1.5 bg-[#06C755] hover:bg-[#05b34c] text-white font-bold rounded-lg text-xs flex items-center gap-1.5 shadow-sm transition-all cursor-pointer"
                           >
-                            <MessageCircle className="w-3.5 h-3.5" />
-                            <span>เปิดแอป LINE ส่งให้ผู้เช่าทันที</span>
+                            <ImageIcon className="w-3.5 h-3.5" />
+                            <span>คัดลอกรูปการ์ด+QR (วางส่งใน LINE คนนี้ทันที)</span>
                           </button>
                           <button
                             type="button"
                             onClick={() => {
                               setActiveTab('share');
-                              handleCopyText();
+                              handleShareOrDownloadBillCard();
                             }}
                             className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-lg text-xs flex items-center gap-1.5 transition-all cursor-pointer"
                           >
-                            <Copy className="w-3.5 h-3.5" />
-                            <span>คัดลอกข้อความ</span>
+                            <Download className="w-3.5 h-3.5" />
+                            <span>บันทึกรูปการ์ด</span>
                           </button>
                         </div>
                       )}

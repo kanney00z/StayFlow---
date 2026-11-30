@@ -1,6 +1,5 @@
 import { UtilityBill, PropertyProfile, LeaseContract } from '../types';
 import { formatCurrency, formatDateThai } from '../utils/formatters';
-import { getPromptPayQRImageUrl } from '../utils/promptpay';
 
 export const DEFAULT_LINE_CHANNEL_ACCESS_TOKEN = 
   'A3MYk1t4yDEYlqdELn6tu3DLHYlFLe4fOTht/6/HFCRB5SAuRl/3xLydLY2ucXjU5LERtRy7GBFjZKO4iydoPP6HQM7FqW+PF0UeMTeRddVYOz1ULrGSjnjieJh9KKvcm+ryfDjouZSEA9/wIwM+IwdB04t89/1O/w1cDnyilFU=';
@@ -166,6 +165,65 @@ export async function fetchLineBotInfo(customToken?: string): Promise<LineBotInf
   }
 }
 
+export interface LineContact {
+  userId: string;
+  displayName: string;
+  pictureUrl?: string;
+  roomNumber?: string;
+  tenantName?: string;
+  lastMessage?: string;
+  updatedAt: number;
+}
+
+export async function fetchLineContacts(): Promise<LineContact[]> {
+  try {
+    const res = await fetch('/api/line/contacts');
+    const result = await parseSafeResponse<{ contacts?: LineContact[] }>(res);
+    if (result.success && Array.isArray(result.data?.contacts)) {
+      return result.data.contacts;
+    }
+  } catch {
+    // Ignore
+  }
+  return [];
+}
+
+export async function saveLineContact(
+  userId: string,
+  roomNumber?: string,
+  tenantName?: string,
+  customToken?: string
+): Promise<{ success: boolean; contact?: LineContact; profileFound?: boolean; error?: string }> {
+  try {
+    const token = customToken || getStoredLineToken();
+    const res = await fetch('/api/line/contacts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userId, roomNumber, tenantName, token })
+    });
+    const result = await parseSafeResponse<{ contact?: LineContact; profileFound?: boolean }>(res, 'บันทึกผู้รับ LINE ไม่สำเร็จ');
+    if (!result.success) {
+      return { success: false, error: result.error };
+    }
+    return {
+      success: true,
+      contact: result.data?.contact,
+      profileFound: result.data?.profileFound
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message };
+  }
+}
+
+export async function deleteLineContact(userId: string): Promise<boolean> {
+  try {
+    const res = await fetch(`/api/line/contacts/${encodeURIComponent(userId)}`, { method: 'DELETE' });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export interface SendBillOptions {
   targetUserId?: string; // specific LINE user ID (U...) or group ID (C... / R...)
   broadcast?: boolean; // broadcast to all friends of the bot
@@ -177,7 +235,7 @@ export async function sendLineBillReminder(
   bill: UtilityBill,
   property: PropertyProfile,
   options: SendBillOptions = {}
-): Promise<{ success: boolean; mode?: string; recipient?: string; error?: string; isStaticOrNoBackend?: boolean; details?: any }> {
+): Promise<{ success: boolean; mode?: string; recipient?: string; recipientContact?: LineContact | null; error?: string; isStaticOrNoBackend?: boolean; details?: any }> {
   try {
     const token = options.token || getStoredLineToken();
     const res = await fetch('/api/line/send-bill', {
@@ -508,7 +566,6 @@ export function getLineShareText(
 ): string {
   const isOverdue = bill.paymentStatus === 'overdue';
   const statusEmoji = isOverdue ? '⚠️ [เกินกำหนดชำระ]' : '🔔 [แจ้งเตือนกำหนดชำระเงิน]';
-  const qrImageUrl = getPromptPayQRImageUrl(property.promptPayId, Number(bill.grandTotal) || 0);
 
   return `${statusEmoji}
 📋 ใบแจ้งหนี้ห้อง ${bill.roomNumber} (${property.name})
@@ -525,20 +582,18 @@ ${bill.paidAmount && bill.paidAmount > 0 ? `💵 ชำระแล้ว: ${for
 💳 ช่องทางการชำระเงิน:
 ${property.promptPayId ? `📲 พร้อมเพย์: ${property.promptPayId}\n👤 ชื่อบัญชี: ${property.promptPayName || property.name}` : ''}
 ${property.bankAccount ? `🏦 ธนาคาร: ${property.bankName} ${property.bankAccount}\n👤 ชื่อบัญชี: ${property.bankAccountName || property.promptPayName || property.name}` : ''}
-${qrImageUrl ? `\n📲 สแกน QR Code จ่ายเงิน: ${qrImageUrl}` : ''}
 ${customNote ? `\n💬 ข้อความเพิ่มเติม: ${customNote}` : ''}
 เมื่อโอนเงินแล้ว กรุณาส่งสลิปแจ้งโอนในแชทนี้ได้เลยครับ/ค่ะ 🙏`;
 }
 
 /**
- * Compact bill summary guaranteed to stay well within LINE's URL limit (includes PromptPay QR link)
+ * Compact bill summary guaranteed to stay well within LINE's URL limit
  */
 export function getCompactLineShareText(
   bill: UtilityBill,
   property: PropertyProfile,
   customNote?: string
 ): string {
-  const qrImageUrl = getPromptPayQRImageUrl(property.promptPayId, Number(bill.grandTotal) || 0);
   const lines = [
     `🔔 บิลห้อง ${bill.roomNumber} (${bill.monthYear})`,
     `คุณ${bill.tenantName} | ครบกำหนด ${formatDateThai(bill.dueDate)}`,
@@ -547,10 +602,8 @@ export function getCompactLineShareText(
   ];
   if (property.promptPayId) {
     lines.push(`📲 พร้อมเพย์: ${property.promptPayId} (${property.promptPayName || property.name})`);
-    if (qrImageUrl) {
-      lines.push(`📲 QR สแกนจ่าย: ${qrImageUrl}`);
-    }
-  } else if (property.bankAccount) {
+  }
+  if (property.bankAccount) {
     lines.push(`🏦 ${property.bankName} ${property.bankAccount} (${property.bankAccountName || property.name})`);
   }
   if (customNote && customNote.trim()) {

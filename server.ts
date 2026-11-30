@@ -230,12 +230,173 @@ function getActiveLineToken(customToken?: string): string {
 }
 
 // -------------------------------------------------------------
+// LINE Contacts Store & Webhook Auto-Capture
+// -------------------------------------------------------------
+interface LineContactRecord {
+  userId: string;
+  displayName: string;
+  pictureUrl?: string;
+  roomNumber?: string;
+  tenantName?: string;
+  lastMessage?: string;
+  updatedAt: number;
+}
+
+const LINE_CONTACTS_FILE = path.join(DATA_DIR, 'line_contacts.json');
+let lineContacts: LineContactRecord[] = [];
+try {
+  if (fs.existsSync(LINE_CONTACTS_FILE)) {
+    const raw = fs.readFileSync(LINE_CONTACTS_FILE, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) lineContacts = parsed;
+  }
+} catch {
+  lineContacts = [];
+}
+
+function saveLineContactsToDisk() {
+  try {
+    fs.writeFileSync(LINE_CONTACTS_FILE, JSON.stringify(lineContacts, null, 2), 'utf-8');
+  } catch (err) {
+    console.warn('Could not persist LINE contacts:', err);
+  }
+}
+
+async function fetchLineUserProfile(userId: string, token: string): Promise<{ displayName?: string; pictureUrl?: string } | null> {
+  try {
+    const resp = await fetch(`https://api.line.me/v2/bot/profile/${encodeURIComponent(userId)}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (!resp.ok) return null;
+    const data: any = await resp.json();
+    return {
+      displayName: data?.displayName,
+      pictureUrl: data?.pictureUrl
+    };
+  } catch {
+    return null;
+  }
+}
+
+function upsertLineContact(record: Partial<LineContactRecord> & { userId: string }): LineContactRecord {
+  const existingIdx = lineContacts.findIndex(c => c.userId === record.userId);
+  const existing = existingIdx >= 0 ? lineContacts[existingIdx] : undefined;
+  const merged: LineContactRecord = {
+    userId: record.userId,
+    displayName: record.displayName || existing?.displayName || `ผู้ใช้ LINE (${record.userId.slice(0, 8)}...)`,
+    pictureUrl: record.pictureUrl || existing?.pictureUrl,
+    roomNumber: record.roomNumber !== undefined ? record.roomNumber : existing?.roomNumber,
+    tenantName: record.tenantName !== undefined ? record.tenantName : existing?.tenantName,
+    lastMessage: record.lastMessage !== undefined ? record.lastMessage : existing?.lastMessage,
+    updatedAt: Date.now()
+  };
+  if (existingIdx >= 0) {
+    lineContacts[existingIdx] = merged;
+  } else {
+    lineContacts.unshift(merged);
+  }
+  lineContacts.sort((a, b) => b.updatedAt - a.updatedAt);
+  saveLineContactsToDisk();
+  return merged;
+}
+
+// -------------------------------------------------------------
 // LINE Bot API Endpoints
 // -------------------------------------------------------------
 
 // 1. Health check
 app.get('/api/health', (req: Request, res: Response) => {
   res.json({ status: 'ok', serverTime: new Date().toISOString() });
+});
+
+// 1b. LINE Contacts Management (Captured via Webhook or saved manually)
+app.get('/api/line/contacts', (req: Request, res: Response) => {
+  res.json({ success: true, contacts: lineContacts });
+});
+
+app.post('/api/line/contacts', async (req: Request, res: Response) => {
+  try {
+    const { userId, roomNumber, tenantName, displayName, token: customToken } = req.body || {};
+    if (!userId || typeof userId !== 'string' || !userId.trim()) {
+      res.status(400).json({ success: false, error: 'กรุณาระบุ LINE User ID' });
+      return;
+    }
+    const cleanId = userId.trim();
+    const token = getActiveLineToken(customToken);
+    const profile = await fetchLineUserProfile(cleanId, token);
+    const saved = upsertLineContact({
+      userId: cleanId,
+      displayName: profile?.displayName || displayName,
+      pictureUrl: profile?.pictureUrl,
+      roomNumber: roomNumber?.toString().trim() || undefined,
+      tenantName: tenantName?.toString().trim() || undefined,
+    });
+    res.json({ success: true, contact: saved, profileFound: Boolean(profile) });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.delete('/api/line/contacts/:userId', (req: Request, res: Response) => {
+  const userId = req.params.userId;
+  lineContacts = lineContacts.filter(c => c.userId !== userId);
+  saveLineContactsToDisk();
+  res.json({ success: true });
+});
+
+// 1c. LINE Webhook (auto-captures User ID & display profile when tenant adds OA or texts their room)
+app.post('/api/line/webhook', async (req: Request, res: Response) => {
+  res.status(200).json({ ok: true });
+  try {
+    const events = Array.isArray(req.body?.events) ? req.body.events : [];
+    const token = getActiveLineToken();
+
+    for (const ev of events) {
+      const userId = ev?.source?.userId;
+      if (!userId || typeof userId !== 'string') continue;
+
+      const profile = await fetchLineUserProfile(userId, token);
+      let matchedRoom: string | undefined;
+      let matchedTenantName: string | undefined;
+      const msgText = ev?.type === 'message' && ev?.message?.type === 'text' ? String(ev.message.text || '').trim() : undefined;
+
+      if (msgText && inMemoryState) {
+        const roomsList = Array.isArray(inMemoryState.rooms) ? inMemoryState.rooms : [];
+        const foundRoom = roomsList.find((r: any) =>
+          r?.number && msgText.toLowerCase().includes(String(r.number).toLowerCase())
+        );
+        if (foundRoom) {
+          matchedRoom = String(foundRoom.number);
+          matchedTenantName = foundRoom.currentTenant?.name;
+        }
+      }
+
+      upsertLineContact({
+        userId,
+        displayName: profile?.displayName,
+        pictureUrl: profile?.pictureUrl,
+        roomNumber: matchedRoom,
+        tenantName: matchedTenantName,
+        lastMessage: msgText || (ev?.type === 'follow' ? 'เพิ่มเพื่อนใหม่' : undefined)
+      });
+
+      if (ev?.replyToken && (ev?.type === 'follow' || (msgText && /^(ลงทะเบียน|ห้อง|id|เช็ค|บิล)/i.test(msgText)))) {
+        const replyText = matchedRoom
+          ? `✅ ลงทะเบียนรับบิลห้อง ${matchedRoom} เรียบร้อยแล้วครับ!\n👤 ชื่อ LINE: ${profile?.displayName || '-'}\nรหัสผู้รับ: ${userId}`
+          : `👋 สวัสดีครับ คุณ${profile?.displayName || ''}\nระบบบันทึกรายชื่อของคุณเรียบร้อยแล้ว (พิมพ์เลขห้องพักของท่าน เช่น "101" หรือ "Dev" เพื่อให้ระบบผูกห้องรับใบแจ้งหนี้อัตโนมัติ)`;
+        await fetch('https://api.line.me/v2/bot/message/reply', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            replyToken: ev.replyToken,
+            messages: [{ type: 'text', text: replyText }]
+          })
+        }).catch(() => {});
+      }
+    }
+  } catch (err) {
+    console.warn('LINE webhook processing error:', err);
+  }
 });
 
 // 2. LINE Bot info & quota
@@ -455,10 +616,24 @@ app.post('/api/line/send-bill', async (req: Request, res: Response) => {
       return;
     }
 
+    let recipientContact: LineContactRecord | null = null;
+    if (targetUserId && targetUserId.trim()) {
+      const cleanUid = targetUserId.trim();
+      const profile = await fetchLineUserProfile(cleanUid, token);
+      recipientContact = upsertLineContact({
+        userId: cleanUid,
+        displayName: profile?.displayName,
+        pictureUrl: profile?.pictureUrl,
+        roomNumber: bill?.roomNumber ? String(bill.roomNumber) : undefined,
+        tenantName: bill?.tenantName ? String(bill.tenantName) : undefined
+      });
+    }
+
     res.json({
       success: true,
       mode: endpoint.includes('broadcast') ? (broadcast ? 'broadcast' : 'validated') : 'push',
       recipient: targetUserId || (broadcast ? 'all_friends' : 'syntax_validated'),
+      recipientContact,
       flexMessage
     });
   } catch (err: any) {

@@ -16,8 +16,6 @@ import { printHtmlContent, generateInvoiceHtml, downloadHtmlFile } from '../../u
 import { LineBillNotifyModal } from './LineBillNotifyModal';
 import { BankLogo } from '../ui/BankLogo';
 import { BankSelector } from '../ui/BankSelector';
-import { buildSafeLineShareUrl, getCompactLineShareText } from '../../lib/lineService';
-import { getPromptPayQRImageUrl } from '../../utils/promptpay';
 import { generateBillCardImage } from '../../utils/billCardImage';
 
 interface InvoiceModalProps {
@@ -169,7 +167,6 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   };
 
   const getLineInvoiceText = () => {
-    const qrUrl = getPromptPayQRImageUrl(property.promptPayId, Number(bill.grandTotal) || 0);
     return `📋 ใบแจ้งหนี้ห้อง ${bill.roomNumber} (${property.name})
 ประจำเดือน: ${bill.monthYear} (บิลลำดับที่ ${billSeqNumber} / ทั้งหมด ${roomBillsCount} บิล)
 ผู้เช่า: ${bill.tenantName} (โทร. ${bill.tenantPhone || '-'})
@@ -183,7 +180,7 @@ ${bill.paidAmount && bill.paidAmount > 0 ? `💵 ชำระแล้ว: ${for
 ------------------------------
 📲 โอนพร้อมเพย์: ${property.promptPayId} (${property.promptPayName})
 🏦 บัญชีธนาคาร: ${property.bankName} ${property.bankAccount} (${property.bankAccountName})
-${qrUrl ? `📲 สแกน QR Code จ่ายเงิน: ${qrUrl}\n` : ''}ขอบคุณครับ/ค่ะ 🙏`;
+ขอบคุณครับ/ค่ะ 🙏`;
   };
 
   const handleCopyLineText = () => {
@@ -202,15 +199,28 @@ ${qrUrl ? `📲 สแกน QR Code จ่ายเงิน: ${qrUrl}\n` : ''}
     setTimeout(() => setCopiedLine(false), 3500);
   };
 
-  const handleOpenDirectLineShare = () => {
-    handleCopyLineText();
-    const text = getLineInvoiceText();
-    const compact = getCompactLineShareText(bill, property);
-    const lineUrl = buildSafeLineShareUrl(text, compact);
-    const win = window.open(lineUrl, '_blank', 'noopener,noreferrer');
-    if (!win || win.closed || typeof win.closed === 'undefined') {
-      setShowLineNotifyModal(true);
+  const handleOpenDirectLineShare = async () => {
+    try {
+      const res = await generateBillCardImage(bill, property);
+      const file = new File([res.blob], `Bill_Room_${bill.roomNumber}_${bill.grandTotal}THB.png`, {
+        type: 'image/png',
+      });
+      if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({
+          title: `ใบแจ้งหนี้ห้อง ${bill.roomNumber} (${property.name})`,
+          files: [file],
+        });
+        return;
+      }
+      if (navigator.clipboard && typeof ClipboardItem !== 'undefined') {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': res.blob })]);
+        setCopiedCardImg(true);
+        setTimeout(() => setCopiedCardImg(false), 3500);
+      }
+    } catch (err: any) {
+      if (err?.name === 'AbortError') return;
     }
+    setShowLineNotifyModal(true);
   };
 
   const handleCopyBillCardImage = async () => {
