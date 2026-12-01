@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Calculator, Droplets, Zap, Settings, RefreshCw, 
@@ -20,7 +20,7 @@ interface UtilityCalculatorProps {
   bookings?: Booking[];
   utilityConfig: UtilityRateConfig;
   onUpdateUtilityConfig: (newConfig: UtilityRateConfig) => void;
-  onUpdateRoomMeters: (roomId: string, newWater: number, newElec: number) => void;
+  onUpdateRoomMeters: (roomId: string, newWater: number, newElec: number, prevWater?: number, prevElec?: number) => void;
   onGenerateBill: (bill: UtilityBill) => void;
   onDeleteBill?: (billId: string) => void;
   onOpenInvoiceModal: (bill: UtilityBill) => void;
@@ -59,6 +59,30 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
   const [historyMonthFilter, setHistoryMonthFilter] = useState<string>('all');
   const [historySearchQuery, setHistorySearchQuery] = useState<string>('');
 
+  // Helper: find latest bill for room & month
+  const findLatestBillForRoomMonth = (
+    billsList: UtilityBill[],
+    room: Room,
+    monthYear: string
+  ): UtilityBill | undefined => {
+    const matches = billsList.filter(
+      b => (b.roomId === room.id || b.roomNumber === room.number) && b.monthYear === monthYear
+    );
+    if (matches.length === 0) return undefined;
+    if (matches.length === 1) return matches[0];
+    // Prefer newest bill by timestamp embedded in id (bill-<ts>-...) or billingDate or array order
+    const getSortKey = (b: UtilityBill) => {
+      const m = /^bill-(\d+)/.exec(b.id);
+      if (m) return Number(m[1]);
+      return b.billingDate ? new Date(b.billingDate).getTime() || 0 : 0;
+    };
+    return [...matches].sort((a, b) => getSortKey(b) - getSortKey(a))[0];
+  };
+
+  // Track which rooms the user has actively edited in the current month session
+  const dirtyRoomsRef = useRef<Record<string, boolean>>({});
+  const prevSelectedMonthRef = useRef<string>(selectedMonth);
+
   // Meter edit states per room
   const [meterDrafts, setMeterDrafts] = useState<{
     [roomId: string]: {
@@ -73,11 +97,12 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
   }>(() => {
     const initial: any = {};
     rooms.forEach((r) => {
+      const existingBill = findLatestBillForRoomMonth(existingBills, r, selectedMonth);
       initial[r.id] = {
-        prevWater: r.previousWaterMeter,
-        currWater: r.currentWaterMeter,
-        prevElec: r.previousElecMeter,
-        currElec: r.currentElecMeter,
+        prevWater: existingBill ? existingBill.prevWaterMeter : r.previousWaterMeter,
+        currWater: existingBill ? existingBill.currWaterMeter : r.currentWaterMeter,
+        prevElec: existingBill ? existingBill.prevElecMeter : r.previousElecMeter,
+        currElec: existingBill ? existingBill.currElecMeter : r.currentElecMeter,
         otherFee: 0,
         otherNote: '',
         discount: 0,
@@ -85,6 +110,53 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
     });
     return initial;
   });
+
+  // Keep meterDrafts synchronized when rooms, existingBills, or selectedMonth update
+  useEffect(() => {
+    const monthChanged = prevSelectedMonthRef.current !== selectedMonth;
+    if (monthChanged) {
+      dirtyRoomsRef.current = {};
+      prevSelectedMonthRef.current = selectedMonth;
+    }
+
+    setMeterDrafts((prev) => {
+      let changed = false;
+      const next = { ...prev };
+
+      rooms.forEach((r) => {
+        if (!monthChanged && dirtyRoomsRef.current[r.id] && next[r.id]) {
+          return;
+        }
+        const existingBill = findLatestBillForRoomMonth(existingBills, r, selectedMonth);
+        const targetPrevWater = existingBill ? existingBill.prevWaterMeter : r.previousWaterMeter;
+        const targetCurrWater = existingBill ? existingBill.currWaterMeter : r.currentWaterMeter;
+        const targetPrevElec = existingBill ? existingBill.prevElecMeter : r.previousElecMeter;
+        const targetCurrElec = existingBill ? existingBill.currElecMeter : r.currentElecMeter;
+
+        const cur = next[r.id];
+        if (
+          !cur ||
+          cur.prevWater !== targetPrevWater ||
+          cur.currWater !== targetCurrWater ||
+          cur.prevElec !== targetPrevElec ||
+          cur.currElec !== targetCurrElec
+        ) {
+          next[r.id] = {
+            prevWater: targetPrevWater,
+            currWater: targetCurrWater,
+            prevElec: targetPrevElec,
+            currElec: targetCurrElec,
+            otherFee: cur?.otherFee ?? 0,
+            otherNote: cur?.otherNote ?? '',
+            discount: cur?.discount ?? 0,
+          };
+          changed = true;
+        }
+      });
+
+      return changed ? next : prev;
+    });
+  }, [rooms, existingBills, selectedMonth]);
 
   // Rates draft for config modal
   const [tempRates, setTempRates] = useState<UtilityRateConfig>(utilityConfig);
@@ -167,6 +239,7 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
     field: 'currWater' | 'currElec' | 'prevWater' | 'prevElec' | 'otherFee' | 'discount',
     val: number
   ) => {
+    dirtyRoomsRef.current[roomId] = true;
     setMeterDrafts((prev) => ({
       ...prev,
       [roomId]: {
@@ -180,7 +253,8 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
   const handleSaveMeters = (roomId: string) => {
     const draft = meterDrafts[roomId];
     if (!draft) return;
-    onUpdateRoomMeters(roomId, draft.currWater, draft.currElec);
+    dirtyRoomsRef.current[roomId] = false;
+    onUpdateRoomMeters(roomId, draft.currWater, draft.currElec, draft.prevWater, draft.prevElec);
     setSavedSuccessMsg(`บันทึกมิเตอร์ห้อง ${rooms.find(r => r.id === roomId)?.number} เรียบร้อยแล้ว`);
     setTimeout(() => setSavedSuccessMsg(null), 3000);
   };
@@ -269,7 +343,8 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
     };
 
     // Synchronize current meter readings into room state
-    onUpdateRoomMeters(room.id, draft.currWater, draft.currElec);
+    dirtyRoomsRef.current[room.id] = false;
+    onUpdateRoomMeters(room.id, draft.currWater, draft.currElec, draft.prevWater, draft.prevElec);
 
     // Save as new bill in history
     onGenerateBill(newBill);
@@ -327,7 +402,7 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
         elecUnits,
         elecRate: utilityConfig.elecRatePerUnit,
         elecAmount,
-        roomRentAmount: r.monthlyRate,
+        roomRentAmount: roomRent,
         commonFee: utilityConfig.commonFeeMonthly,
         internetFee: 0,
         parkingFee: 0,
@@ -339,7 +414,8 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
         paymentStatus: existing?.paymentStatus || 'unpaid',
       };
 
-      onUpdateRoomMeters(r.id, draft.currWater, draft.currElec);
+      dirtyRoomsRef.current[r.id] = false;
+      onUpdateRoomMeters(r.id, draft.currWater, draft.currElec, draft.prevWater, draft.prevElec);
       onGenerateBill(newBill);
     });
 
@@ -601,10 +677,8 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
                     const commonCost = isRoomOccupied ? (utilityConfig.commonFeeMonthly + utilityConfig.trashFeeMonthly) : 0;
                     const totalRoomBill = isRoomOccupied ? (rentAmount + commonCost + waterCost + elecCost) : (waterCost + elecCost);
 
-                    // Existing bill status if already generated
-                    const existingBill = existingBills.find(
-                      b => b.roomId === room.id && b.monthYear === selectedMonth
-                    );
+                    // Existing bill status if already generated (always compare against latest bill for this room & month)
+                    const existingBill = findLatestBillForRoomMonth(existingBills, room, selectedMonth);
 
                     // Check if meter reading in draft differs from what was saved in the existing bill
                     const isMeterModifiedFromBill = existingBill ? (
@@ -790,9 +864,22 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
                             <button
                               type="button"
                               onClick={() => {
-                                // Reset meter to previous values
-                                handleMeterChange(room.id, 'currWater', room.previousWaterMeter);
-                                handleMeterChange(room.id, 'currElec', room.previousElecMeter);
+                                // Reset meter back to saved bill (if issued for this month) or previous room meter
+                                const resetWaterPrev = existingBill ? existingBill.prevWaterMeter : room.previousWaterMeter;
+                                const resetWaterCurr = existingBill ? existingBill.currWaterMeter : room.previousWaterMeter;
+                                const resetElecPrev = existingBill ? existingBill.prevElecMeter : room.previousElecMeter;
+                                const resetElecCurr = existingBill ? existingBill.currElecMeter : room.previousElecMeter;
+                                dirtyRoomsRef.current[room.id] = false;
+                                setMeterDrafts((prev) => ({
+                                  ...prev,
+                                  [room.id]: {
+                                    ...prev[room.id],
+                                    prevWater: resetWaterPrev,
+                                    currWater: resetWaterCurr,
+                                    prevElec: resetElecPrev,
+                                    currElec: resetElecCurr,
+                                  },
+                                }));
                               }}
                               className="p-1.5 bg-slate-100 hover:bg-slate-200 text-slate-500 hover:text-slate-700 rounded-lg transition-all cursor-pointer shrink-0"
                               title="ล้าง/รีเซ็ตมิเตอร์กลับเป็นค่าเดิม"

@@ -704,14 +704,20 @@ export default function App() {
   };
 
   // Handlers for Meter update
-  const handleUpdateRoomMeters = (roomId: string, newWater: number, newElec: number) => {
+  const handleUpdateRoomMeters = (
+    roomId: string,
+    newWater: number,
+    newElec: number,
+    prevWater?: number,
+    prevElec?: number
+  ) => {
     const updated = latestStateRef.current.rooms.map(r => {
       if (r.id === roomId) {
         return {
           ...r,
-          previousWaterMeter: r.currentWaterMeter,
+          previousWaterMeter: prevWater !== undefined ? prevWater : r.currentWaterMeter,
           currentWaterMeter: newWater,
-          previousElecMeter: r.currentElecMeter,
+          previousElecMeter: prevElec !== undefined ? prevElec : r.currentElecMeter,
           currentElecMeter: newElec,
           meterLastUpdated: new Date().toISOString().split('T')[0],
         };
