@@ -32,6 +32,7 @@ export function getRoomOccupant(
       phone: room.currentTenant.phone || '',
       rentalType: room.currentTenant.rentalType || 'monthly',
       startDate: room.currentTenant.startDate,
+      endDate: room.currentTenant.endDate,
       source: 'room_field',
     };
   }
@@ -105,6 +106,7 @@ export function reconcileRoomsWithOccupants(
           phone: occupant.phone,
           rentalType: occupant.rentalType,
           startDate: occupant.startDate || new Date().toISOString().split('T')[0],
+          ...(occupant.endDate ? { endDate: occupant.endDate } : {}),
         }
       };
     }

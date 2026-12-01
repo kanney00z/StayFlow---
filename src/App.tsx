@@ -14,6 +14,7 @@ import {
   UtilityBill, PropertyProfile, RoomStatus, LeaseContract 
 } from './types';
 import { getRoomOccupant, reconcileRoomsWithOccupants } from './utils/tenantResolver';
+import { addMonthsToDate, addDaysToDate } from './utils/formatters';
 
 import {
   INITIAL_PROPERTY_PROFILE,
@@ -886,6 +887,7 @@ export default function App() {
           phone: newTenant.phone,
           rentalType: 'monthly' as const,
           startDate: newTenant.startDate,
+          endDate: newTenant.endDate,
         }
       } : r);
 
@@ -1009,6 +1011,180 @@ export default function App() {
     const updated = latestStateRef.current.bookings.map(b => b.id === bookingId ? { ...b, paymentStatus: status } : b);
     commitLocalMutation({ bookings: updated }, [{ action: 'BOOKINGS_UPDATE', data: updated }]);
     saveBookingsToCloud(updated);
+  };
+
+  const handleExtendBooking = (
+    bookingId: string,
+    addUnits: number,
+    options?: {
+      addedAmount?: number;
+      paymentStatus?: 'paid' | 'pending';
+    }
+  ) => {
+    if (!addUnits || addUnits <= 0) return;
+    const curr = latestStateRef.current;
+    const targetBooking = curr.bookings.find(b => b.id === bookingId);
+    if (!targetBooking) return;
+
+    const newCheckOutDate = targetBooking.rentalType === 'monthly'
+      ? addMonthsToDate(targetBooking.checkOutDate, addUnits)
+      : addDaysToDate(targetBooking.checkOutDate, addUnits);
+
+    const addedAmount = options?.addedAmount !== undefined ? Math.max(0, options.addedAmount) : 0;
+    const nextStatus = options?.paymentStatus ?? targetBooking.paymentStatus;
+
+    const updatedBookings = curr.bookings.map(b => {
+      if (b.id !== bookingId) return b;
+      return {
+        ...b,
+        checkOutDate: newCheckOutDate,
+        durationUnits: (b.durationUnits || 1) + addUnits,
+        roomRateTotal: (b.roomRateTotal || 0) + addedAmount,
+        totalAmount: (b.totalAmount || 0) + addedAmount,
+        paymentStatus: nextStatus,
+      };
+    });
+
+    let updatedTenants = curr.tenants;
+    let tenantsChanged = false;
+    let updatedRooms = curr.rooms;
+    let roomsChanged = false;
+
+    if (targetBooking.rentalType === 'monthly') {
+      const matchedTenant = curr.tenants.find(
+        t =>
+          t.status !== 'checked_out' &&
+          (t.roomId === targetBooking.roomId || t.roomNumber === targetBooking.roomNumber)
+      ) || curr.tenants.find(
+        t => t.name === targetBooking.guestName && t.phone === targetBooking.phone && t.status !== 'checked_out'
+      );
+
+      if (matchedTenant) {
+        updatedTenants = curr.tenants.map(t =>
+          t.id === matchedTenant.id
+            ? { ...t, endDate: newCheckOutDate, status: 'active' as const }
+            : t
+        );
+        tenantsChanged = true;
+      }
+
+      updatedRooms = curr.rooms.map(r => {
+        if ((r.id === targetBooking.roomId || r.number === targetBooking.roomNumber) && r.currentTenant) {
+          roomsChanged = true;
+          return {
+            ...r,
+            currentTenant: {
+              ...r.currentTenant,
+              endDate: newCheckOutDate,
+            },
+          };
+        }
+        return r;
+      });
+    }
+
+    const broadcasts: Array<{ action: RealtimeSyncPayload['action']; data: any }> = [
+      { action: 'BOOKINGS_UPDATE', data: updatedBookings },
+    ];
+    if (tenantsChanged) broadcasts.push({ action: 'TENANTS_UPDATE', data: updatedTenants });
+    if (roomsChanged) broadcasts.push({ action: 'ROOMS_UPDATE', data: updatedRooms });
+
+    commitLocalMutation(
+      {
+        bookings: updatedBookings,
+        ...(tenantsChanged ? { tenants: updatedTenants } : {}),
+        ...(roomsChanged ? { rooms: updatedRooms } : {}),
+      },
+      broadcasts
+    );
+
+    saveBookingsToCloud(updatedBookings);
+    if (tenantsChanged) saveTenantsToCloud(updatedTenants);
+    if (roomsChanged) saveRoomsToCloud(updatedRooms);
+  };
+
+  const handleExtendTenant = (
+    tenantId: string,
+    addMonths: number,
+    options?: {
+      addedAmount?: number;
+      paymentStatus?: 'paid' | 'pending';
+    }
+  ) => {
+    if (!addMonths || addMonths <= 0) return;
+    const curr = latestStateRef.current;
+    const targetTenant = curr.tenants.find(t => t.id === tenantId);
+    if (!targetTenant) return;
+
+    const baseEndDate = targetTenant.endDate || addMonthsToDate(targetTenant.startDate, 1);
+    const newEndDate = addMonthsToDate(baseEndDate, addMonths);
+    const addedAmount = options?.addedAmount !== undefined ? Math.max(0, options.addedAmount) : 0;
+
+    const updatedTenants = curr.tenants.map(t =>
+      t.id === tenantId
+        ? { ...t, endDate: newEndDate, status: 'active' as const }
+        : t
+    );
+
+    let roomsChanged = false;
+    const updatedRooms = curr.rooms.map(r => {
+      if ((r.id === targetTenant.roomId || r.number === targetTenant.roomNumber) && r.currentTenant) {
+        roomsChanged = true;
+        return {
+          ...r,
+          currentTenant: {
+            ...r.currentTenant,
+            endDate: newEndDate,
+          },
+        };
+      }
+      return r;
+    });
+
+    const matchedBooking = curr.bookings.find(
+      b =>
+        b.rentalType === 'monthly' &&
+        b.paymentStatus !== 'cancelled' &&
+        (b.roomId === targetTenant.roomId || b.roomNumber === targetTenant.roomNumber)
+    );
+
+    let updatedBookings = curr.bookings;
+    let bookingsChanged = false;
+    if (matchedBooking) {
+      bookingsChanged = true;
+      const nextStatus = options?.paymentStatus ?? matchedBooking.paymentStatus;
+      updatedBookings = curr.bookings.map(b =>
+        b.id === matchedBooking.id
+          ? {
+              ...b,
+              checkOutDate: newEndDate,
+              durationUnits: (b.durationUnits || 1) + addMonths,
+              roomRateTotal: (b.roomRateTotal || 0) + addedAmount,
+              totalAmount: (b.totalAmount || 0) + addedAmount,
+              paymentStatus: nextStatus,
+            }
+          : b
+      );
+    }
+
+    const broadcasts: Array<{ action: RealtimeSyncPayload['action']; data: any }> = [
+      { action: 'TENANTS_UPDATE', data: updatedTenants },
+    ];
+    if (roomsChanged) broadcasts.push({ action: 'ROOMS_UPDATE', data: updatedRooms });
+    if (bookingsChanged) broadcasts.push({ action: 'BOOKINGS_UPDATE', data: updatedBookings });
+
+    commitLocalMutation(
+      {
+        tenants: updatedTenants,
+        ...(roomsChanged ? { rooms: updatedRooms } : {}),
+        ...(bookingsChanged ? { bookings: updatedBookings } : {}),
+      },
+      broadcasts
+    );
+
+    saveTenantsToCloud(updatedTenants);
+    if (roomsChanged) saveRoomsToCloud(updatedRooms);
+    if (bookingsChanged) saveBookingsToCloud(updatedBookings);
   };
 
   const handleCloudDataSynced = (data: {
@@ -1137,6 +1313,8 @@ export default function App() {
                 onCheckOutTenant={handleCheckOutTenant}
                 onDeleteTenant={handleDeleteTenant}
                 onUpdateBookingStatus={handleUpdateBookingStatus}
+                onExtendBooking={handleExtendBooking}
+                onExtendTenant={handleExtendTenant}
                 onDeleteBooking={handleDeleteBooking}
                 onClearBookings={handleClearBookings}
                 onOpenInvoiceModal={handleOpenInvoiceModal}
