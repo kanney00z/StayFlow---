@@ -32,6 +32,8 @@ export interface Room {
   currentWaterMeter: number;
   previousElecMeter: number;
   currentElecMeter: number;
+  prevElecMeterImage?: string;
+  currElecMeterImage?: string;
   meterLastUpdated?: string;
 }
 
@@ -184,6 +186,8 @@ export interface UtilityBill {
   // Electricity
   prevElecMeter: number;
   currElecMeter: number;
+  prevElecMeterImage?: string;
+  currElecMeterImage?: string;
   elecUnits: number;
   elecRate: number;
   elecAmount: number;

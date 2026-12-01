@@ -438,6 +438,24 @@ export function generateInvoiceHtml(
         </tbody>
       </table>
 
+      ${(bill.prevElecMeterImage || bill.currElecMeterImage) ? `
+        <div style="margin-bottom: 16px; padding: 10px 12px; background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; page-break-inside: avoid;">
+          <div style="font-size: 11px; font-weight: 700; color: #92400e; margin-bottom: 8px;">
+            ⚡ รูปถ่ายหลักฐานมิเตอร์ไฟฟ้า (เดิม ${bill.prevElecMeter} ➔ ใหม่ ${bill.currElecMeter} = ${bill.elecUnits} หน่วย)
+          </div>
+          <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
+            <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px; text-align: center;">
+              <div style="font-size: 10px; color: #64748b; margin-bottom: 4px;">มิเตอร์ไฟเดิม (${bill.prevElecMeter})</div>
+              ${bill.prevElecMeterImage ? `<img src="${bill.prevElecMeterImage}" style="max-height: 110px; max-width: 100%; object-fit: contain; border-radius: 4px;" />` : `<div style="font-size: 10px; color: #94a3b8; padding: 20px 0;">ไม่มีรูปแนบ</div>`}
+            </div>
+            <div style="background: #ffffff; border: 1px solid #e2e8f0; border-radius: 6px; padding: 6px; text-align: center;">
+              <div style="font-size: 10px; color: #b45309; font-weight: 700; margin-bottom: 4px;">มิเตอร์ไฟใหม่ (${bill.currElecMeter})</div>
+              ${bill.currElecMeterImage ? `<img src="${bill.currElecMeterImage}" style="max-height: 110px; max-width: 100%; object-fit: contain; border-radius: 4px;" />` : `<div style="font-size: 10px; color: #94a3b8; padding: 20px 0;">ไม่มีรูปแนบ</div>`}
+            </div>
+          </div>
+        </div>
+      ` : ''}
+
       <!-- Summary Box -->
       <div style="display: flex; justify-content: space-between; border-top: 2px solid #0f172a; padding-top: 12px; margin-bottom: 24px;">
         <div style="font-size: 11px; color: #475569; max-width: 320px;">

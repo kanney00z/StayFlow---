@@ -681,6 +681,8 @@ export async function fetchAllFromSupabase(): Promise<{
           previousWaterMeter: Number(r.previous_water_meter ?? 0),
           currentElecMeter: Number(r.current_elec_meter ?? 0),
           previousElecMeter: Number(r.previous_elec_meter ?? 0),
+          prevElecMeterImage: r.prev_elec_meter_image || undefined,
+          currElecMeterImage: r.curr_elec_meter_image || undefined,
           meterLastUpdated: r.meter_last_updated,
           images: r.images || [],
           amenities: cleanAmenities,
@@ -757,6 +759,8 @@ export async function fetchAllFromSupabase(): Promise<{
         waterAmount: Number(b.water_amount),
         prevElecMeter: Number(b.prev_elec_meter),
         currElecMeter: Number(b.curr_elec_meter),
+        prevElecMeterImage: b.prev_elec_meter_image || undefined,
+        currElecMeterImage: b.curr_elec_meter_image || undefined,
         elecUnits: Number(b.elec_units),
         elecRate: Number(b.elec_rate),
         elecAmount: Number(b.elec_amount),
@@ -970,6 +974,8 @@ export async function saveRoomsToCloud(rooms: Room[]) {
       previous_water_meter: r.previousWaterMeter,
       current_elec_meter: r.currentElecMeter,
       previous_elec_meter: r.previousElecMeter,
+      prev_elec_meter_image: r.prevElecMeterImage || null,
+      curr_elec_meter_image: r.currElecMeterImage || null,
       meter_last_updated: r.meterLastUpdated,
       images: r.images,
       amenities: r.amenities,
@@ -1115,7 +1121,7 @@ export async function saveBillsToCloud(bills: UtilityBill[]) {
   const supabase = getSupabase();
   if (!supabase || bills.length === 0) return;
   try {
-    const payloads = bills.map(b => ({
+    const basePayloads = bills.map(b => ({
       id: b.id,
       bill_number: b.billNumber,
       room_id: b.roomId,
@@ -1153,7 +1159,15 @@ export async function saveBillsToCloud(bills: UtilityBill[]) {
       slip_image: b.slipImage,
       attached_contract: b.attachedContract,
     }));
-    await supabase.from('utility_bills').upsert(payloads);
+    const fullPayloads = bills.map((b, i) => ({
+      ...basePayloads[i],
+      prev_elec_meter_image: b.prevElecMeterImage || null,
+      curr_elec_meter_image: b.currElecMeterImage || null,
+    }));
+    const { error } = await supabase.from('utility_bills').upsert(fullPayloads);
+    if (error) {
+      await supabase.from('utility_bills').upsert(basePayloads);
+    }
   } catch (err) {
     console.warn('Error saving bills to Supabase:', err);
   }
@@ -1239,6 +1253,8 @@ export async function syncAllToSupabase(data: {
           previous_water_meter: r.previousWaterMeter,
           current_elec_meter: r.currentElecMeter,
           previous_elec_meter: r.previousElecMeter,
+          prev_elec_meter_image: r.prevElecMeterImage || null,
+          curr_elec_meter_image: r.currElecMeterImage || null,
           meter_last_updated: r.meterLastUpdated,
           images: r.images,
           amenities: r.amenities,
@@ -1344,7 +1360,7 @@ export async function syncAllToSupabase(data: {
     // 6. Utility Bills
     if (data.bills.length > 0) {
       try {
-        const billPayloads = data.bills.map(b => ({
+        const baseBillPayloads = data.bills.map(b => ({
           id: b.id,
           bill_number: b.billNumber,
           room_id: b.roomId,
@@ -1382,7 +1398,16 @@ export async function syncAllToSupabase(data: {
           slip_image: b.slipImage,
           attached_contract: b.attachedContract,
         }));
-        const { error } = await supabase.from('utility_bills').upsert(billPayloads);
+        const fullBillPayloads = data.bills.map((b, i) => ({
+          ...baseBillPayloads[i],
+          prev_elec_meter_image: b.prevElecMeterImage || null,
+          curr_elec_meter_image: b.currElecMeterImage || null,
+        }));
+        let { error } = await supabase.from('utility_bills').upsert(fullBillPayloads);
+        if (error) {
+          const fallbackRes = await supabase.from('utility_bills').upsert(baseBillPayloads);
+          error = fallbackRes.error;
+        }
         if (error) throw error;
         savedBills = data.bills.length;
       } catch (e: any) {

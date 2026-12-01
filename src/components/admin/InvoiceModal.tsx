@@ -4,13 +4,14 @@ import {
   X, Printer, CheckCircle2, QrCode, Send, 
   Copy, Check, FileText, Calendar, Building2, User, Phone, Zap, Droplets, CreditCard,
   Upload, Image as ImageIcon, Trash2, Eye, DollarSign, Clock, AlertCircle, Sparkles,
-  RefreshCw, CheckCircle, ArrowRight, Scale, ShieldCheck, Download, MessageCircle
+  RefreshCw, CheckCircle, ArrowRight, Scale, ShieldCheck, Download, MessageCircle, Camera
 } from 'lucide-react';
 import { UtilityBill, PropertyProfile, Room, Tenant, LeaseContract } from '../../types';
 import { formatCurrency, formatDateThai } from '../../utils/formatters';
 import { PromptPayQR } from '../ui/PromptPayQR';
 import { SlipViewerModal } from './SlipViewerModal';
-import { fileToBase64, generateSampleSlip } from '../../utils/slipHelpers';
+import { MeterPhotoLightboxModal } from './MeterPhotoLightboxModal';
+import { fileToBase64, compressImageToBase64, generateSampleSlip } from '../../utils/slipHelpers';
 import { LeaseContractSection } from './LeaseContractSection';
 import { printHtmlContent, generateInvoiceHtml, downloadHtmlFile } from '../../utils/printHelpers';
 import { LineBillNotifyModal } from './LineBillNotifyModal';
@@ -39,6 +40,10 @@ interface InvoiceModalProps {
     }
   ) => void;
   onUpdateBillContract?: (billId: string, contract: LeaseContract) => void;
+  onUpdateBillMeterImages?: (
+    billId: string,
+    images: { prevElecMeterImage?: string | null; currElecMeterImage?: string | null }
+  ) => void;
   bills?: UtilityBill[];
   rooms?: Room[];
   tenants?: Tenant[];
@@ -52,6 +57,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   onUpdateStatus,
   onUpdateBillPayment,
   onUpdateBillContract,
+  onUpdateBillMeterImages,
   bills = [],
   rooms = [],
   tenants = [],
@@ -62,6 +68,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   const [copiedCardImg, setCopiedCardImg] = useState(false);
   const [showLineNotifyModal, setShowLineNotifyModal] = useState(false);
   const [isViewerOpen, setIsViewerOpen] = useState(false);
+  const [isMeterPhotoViewerOpen, setIsMeterPhotoViewerOpen] = useState(false);
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null);
   const [includeContractInPrint, setIncludeContractInPrint] = useState<boolean>(true);
   const [isPrintingInvoice, setIsPrintingInvoice] = useState<boolean>(false);
@@ -259,6 +266,19 @@ ${bill.paidAmount && bill.paidAmount > 0 ? `💵 ชำระแล้ว: ${for
       } catch (err) {
         console.error('Failed to read slip image', err);
       }
+    }
+  };
+
+  const handleMeterPhotoUpload = async (
+    field: 'prevElecMeterImage' | 'currElecMeterImage',
+    file: File
+  ) => {
+    if (!onUpdateBillMeterImages) return;
+    try {
+      const base64 = await compressImageToBase64(file, 960, 0.72);
+      onUpdateBillMeterImages(bill.id, { [field]: base64 });
+    } catch (err) {
+      console.error('Failed to read meter image', err);
     }
   };
 
@@ -713,6 +733,151 @@ ${bill.paidAmount && bill.paidAmount > 0 ? `💵 ชำระแล้ว: ${for
                       </table>
                     </div>
 
+                    {/* Electricity Meter Evidence Photos (Prev vs Curr) */}
+                    {(bill.prevElecMeterImage || bill.currElecMeterImage || onUpdateBillMeterImages) && (
+                      <div className={`mt-5 rounded-2xl border border-amber-200 bg-amber-50/40 p-3.5 ${
+                        !bill.prevElecMeterImage && !bill.currElecMeterImage ? 'no-print' : ''
+                      }`}>
+                        <div className="flex items-center justify-between gap-2 mb-2.5 flex-wrap">
+                          <div className="flex items-center gap-1.5 text-xs font-bold text-amber-900">
+                            <Zap className="w-3.5 h-3.5 text-amber-600" />
+                            <span>รูปถ่ายหลักฐานมิเตอร์ไฟฟ้า (เดิม - ใหม่)</span>
+                            <span className="font-mono text-[11px] font-semibold text-amber-700">
+                              ({bill.prevElecMeter} ➔ {bill.currElecMeter} = {bill.elecUnits} หน่วย)
+                            </span>
+                          </div>
+                          {(bill.prevElecMeterImage || bill.currElecMeterImage) && (
+                            <button
+                              type="button"
+                              onClick={() => setIsMeterPhotoViewerOpen(true)}
+                              className="no-print inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white hover:bg-amber-100 text-amber-800 border border-amber-300 text-[11px] font-semibold cursor-pointer transition-colors"
+                            >
+                              <Eye className="w-3 h-3" />
+                              <span>ขยายดูเปรียบเทียบ</span>
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          {/* Previous Elec Meter Photo */}
+                          <div className="bg-white border border-amber-200/80 rounded-xl p-2.5 flex items-center justify-between gap-3">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {bill.prevElecMeterImage ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setIsMeterPhotoViewerOpen(true)}
+                                  className="w-16 h-12 rounded-lg overflow-hidden border border-amber-300 shrink-0 cursor-pointer bg-slate-900"
+                                >
+                                  <img
+                                    src={bill.prevElecMeterImage}
+                                    alt="มิเตอร์ไฟเดิม"
+                                    className="w-full h-full object-cover"
+                                  />
+                                </button>
+                              ) : (
+                                <div className="w-16 h-12 rounded-lg border border-dashed border-amber-200 bg-amber-50/50 flex items-center justify-center text-amber-400 shrink-0">
+                                  <Camera className="w-4 h-4" />
+                                </div>
+                              )}
+                              <div className="min-w-0">
+                                <span className="text-[10px] font-semibold text-slate-500 block">มิเตอร์ไฟเดิม</span>
+                                <span className="font-mono font-bold text-slate-900 text-xs">{bill.prevElecMeter} หน่วย</span>
+                              </div>
+                            </div>
+                            {onUpdateBillMeterImages && (
+                              <div className="no-print flex items-center gap-1 shrink-0">
+                                <label
+                                  htmlFor={`invoice-prev-elec-${bill.id}`}
+                                  className="px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-[11px] font-semibold cursor-pointer"
+                                >
+                                  {bill.prevElecMeterImage ? 'เปลี่ยน' : 'แนบรูป'}
+                                </label>
+                                <input
+                                  id={`invoice-prev-elec-${bill.id}`}
+                                  type="file"
+                                  accept="image/*"
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    const file = e.target.files?.[0];
+                                    if (file) handleMeterPhotoUpload('prevElecMeterImage', file);
+                                    e.target.value = '';
+                                  }}
+                                />
+                                {bill.prevElecMeterImage && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onUpdateBillMeterImages(bill.id, { prevElecMeterImage: null })}
+                                    className="p-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 cursor-pointer"
+                                    title="ลบรูปมิเตอร์ไฟเดิม"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Current Elec Meter Photo */}
+                          <div className="bg-white border border-amber-300/80 rounded-xl p-2.5 flex items-center justify-between gap-3">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {bill.currElecMeterImage ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setIsMeterPhotoViewerOpen(true)}
+                                  className="w-16 h-12 rounded-lg overflow-hidden border border-amber-400 shrink-0 cursor-pointer bg-slate-900"
+                                >
+                                  <img
+                                    src={bill.currElecMeterImage}
+                                    alt="มิเตอร์ไฟใหม่"
+                                    className="w-full h-full object-cover"
+                                  />
+                                </button>
+                              ) : (
+                                <div className="w-16 h-12 rounded-lg border border-dashed border-amber-200 bg-amber-50/50 flex items-center justify-center text-amber-400 shrink-0">
+                                  <Camera className="w-4 h-4" />
+                                </div>
+                              )}
+                              <div className="min-w-0">
+                                <span className="text-[10px] font-semibold text-amber-700 block">มิเตอร์ไฟใหม่</span>
+                                <span className="font-mono font-bold text-slate-900 text-xs">{bill.currElecMeter} หน่วย</span>
+                              </div>
+                            </div>
+                            {onUpdateBillMeterImages && (
+                              <div className="no-print flex items-center gap-1 shrink-0">
+                                <label
+                                  htmlFor={`invoice-curr-elec-${bill.id}`}
+                                  className="px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 text-[11px] font-semibold cursor-pointer"
+                                >
+                                  {bill.currElecMeterImage ? 'เปลี่ยน' : 'แนบรูป'}
+                                </label>
+                                <input
+                                  id={`invoice-curr-elec-${bill.id}`}
+                                  type="file"
+                                  accept="image/*"
+                                  className="hidden"
+                                  onChange={(e) => {
+                                    const file = e.target.files?.[0];
+                                    if (file) handleMeterPhotoUpload('currElecMeterImage', file);
+                                    e.target.value = '';
+                                  }}
+                                />
+                                {bill.currElecMeterImage && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onUpdateBillMeterImages(bill.id, { currElecMeterImage: null })}
+                                    className="p-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 cursor-pointer"
+                                    title="ลบรูปมิเตอร์ไฟใหม่"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
                     {/* Total Calculation & Payment Stamp Summary */}
                     <div className="mt-6 border-t-2 border-slate-800 pt-4 flex flex-col sm:flex-row justify-between items-start gap-6">
                       <div className="text-xs text-slate-500 space-y-1.5 max-w-sm">
@@ -1071,6 +1236,22 @@ ${bill.paidAmount && bill.paidAmount > 0 ? `💵 ชำระแล้ว: ${for
         onClose={() => setShowLineNotifyModal(false)}
         bill={bill}
         property={property}
+      />
+
+      {/* Electricity Meter Photo Comparison Lightbox */}
+      <MeterPhotoLightboxModal
+        isOpen={isMeterPhotoViewerOpen}
+        onClose={() => setIsMeterPhotoViewerOpen(false)}
+        roomNumber={bill.roomNumber}
+        monthYear={bill.monthYear}
+        prevElecMeter={bill.prevElecMeter}
+        currElecMeter={bill.currElecMeter}
+        prevImage={bill.prevElecMeterImage}
+        currImage={bill.currElecMeterImage}
+        onUploadPrev={onUpdateBillMeterImages ? (file) => handleMeterPhotoUpload('prevElecMeterImage', file) : undefined}
+        onUploadCurr={onUpdateBillMeterImages ? (file) => handleMeterPhotoUpload('currElecMeterImage', file) : undefined}
+        onRemovePrev={onUpdateBillMeterImages ? () => onUpdateBillMeterImages(bill.id, { prevElecMeterImage: null }) : undefined}
+        onRemoveCurr={onUpdateBillMeterImages ? () => onUpdateBillMeterImages(bill.id, { currElecMeterImage: null }) : undefined}
       />
     </>
   );

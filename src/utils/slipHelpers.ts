@@ -9,6 +9,50 @@ export const fileToBase64 = (file: File): Promise<string> => {
   });
 };
 
+export const compressImageToBase64 = async (
+  file: File,
+  maxDimension: number = 960,
+  quality: number = 0.72
+): Promise<string> => {
+  const rawDataUrl = await fileToBase64(file);
+  if (!file.type.startsWith('image/') || file.type === 'image/svg+xml') {
+    return rawDataUrl;
+  }
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        let { width, height } = img;
+        if (width > maxDimension || height > maxDimension) {
+          if (width >= height) {
+            height = Math.round((height * maxDimension) / width);
+            width = maxDimension;
+          } else {
+            width = Math.round((width * maxDimension) / height);
+            height = maxDimension;
+          }
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, width);
+        canvas.height = Math.max(1, height);
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(rawDataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const compressed = canvas.toDataURL('image/jpeg', quality);
+        resolve(compressed.length < rawDataUrl.length ? compressed : rawDataUrl);
+      } catch {
+        resolve(rawDataUrl);
+      }
+    };
+    img.onerror = () => resolve(rawDataUrl);
+    img.src = rawDataUrl;
+  });
+};
+
 // Generate an SVG data URI simulating an official mobile banking transfer slip
 export const generateSampleSlip = (
   roomNumber: string,

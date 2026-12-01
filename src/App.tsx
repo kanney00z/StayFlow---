@@ -709,16 +709,30 @@ export default function App() {
     newWater: number,
     newElec: number,
     prevWater?: number,
-    prevElec?: number
+    prevElec?: number,
+    meterImages?: {
+      prevElecMeterImage?: string | null;
+      currElecMeterImage?: string | null;
+    }
   ) => {
     const updated = latestStateRef.current.rooms.map(r => {
       if (r.id === roomId) {
+        const nextPrevElecImage =
+          meterImages && 'prevElecMeterImage' in meterImages
+            ? meterImages.prevElecMeterImage || undefined
+            : r.prevElecMeterImage;
+        const nextCurrElecImage =
+          meterImages && 'currElecMeterImage' in meterImages
+            ? meterImages.currElecMeterImage || undefined
+            : r.currElecMeterImage;
         return {
           ...r,
           previousWaterMeter: prevWater !== undefined ? prevWater : r.currentWaterMeter,
           currentWaterMeter: newWater,
           previousElecMeter: prevElec !== undefined ? prevElec : r.currentElecMeter,
           currentElecMeter: newElec,
+          prevElecMeterImage: nextPrevElecImage,
+          currElecMeterImage: nextCurrElecImage,
           meterLastUpdated: new Date().toISOString().split('T')[0],
         };
       }
@@ -762,6 +776,8 @@ export default function App() {
       currentWaterMeter: 0,
       previousElecMeter: 0,
       currentElecMeter: 0,
+      prevElecMeterImage: undefined,
+      currElecMeterImage: undefined,
     }));
     commitLocalMutation({ rooms: updated }, [{ action: 'ROOMS_UPDATE', data: updated }]);
     saveRoomsToCloud(updated);
@@ -852,6 +868,61 @@ export default function App() {
 
     if (selectedBillForInvoice && selectedBillForInvoice.id === billId) {
       setSelectedBillForInvoice(prev => prev ? { ...prev, attachedContract: contract } : null);
+    }
+  };
+
+  const handleUpdateBillMeterImages = (
+    billId: string,
+    images: { prevElecMeterImage?: string | null; currElecMeterImage?: string | null }
+  ) => {
+    const targetBill = latestStateRef.current.bills.find(b => b.id === billId);
+    if (!targetBill) return;
+
+    const nextPrevImg =
+      'prevElecMeterImage' in images ? images.prevElecMeterImage || undefined : targetBill.prevElecMeterImage;
+    const nextCurrImg =
+      'currElecMeterImage' in images ? images.currElecMeterImage || undefined : targetBill.currElecMeterImage;
+
+    const updatedBills = latestStateRef.current.bills.map(b =>
+      b.id === billId
+        ? {
+            ...b,
+            prevElecMeterImage: nextPrevImg,
+            currElecMeterImage: nextCurrImg,
+          }
+        : b
+    );
+
+    const updatedRooms = latestStateRef.current.rooms.map(r =>
+      r.id === targetBill.roomId || r.number === targetBill.roomNumber
+        ? {
+            ...r,
+            prevElecMeterImage: nextPrevImg,
+            currElecMeterImage: nextCurrImg,
+          }
+        : r
+    );
+
+    commitLocalMutation(
+      { bills: updatedBills, rooms: updatedRooms },
+      [
+        { action: 'BILLS_UPDATE', data: updatedBills },
+        { action: 'ROOMS_UPDATE', data: updatedRooms },
+      ]
+    );
+    saveBillsToCloud(updatedBills);
+    saveRoomsToCloud(updatedRooms);
+
+    if (selectedBillForInvoice && selectedBillForInvoice.id === billId) {
+      setSelectedBillForInvoice(prev =>
+        prev
+          ? {
+              ...prev,
+              prevElecMeterImage: nextPrevImg,
+              currElecMeterImage: nextCurrImg,
+            }
+          : null
+      );
     }
   };
 
@@ -1386,6 +1457,7 @@ export default function App() {
         onUpdateStatus={handleUpdateBillStatus}
         onUpdateBillPayment={handleUpdateBillPayment}
         onUpdateBillContract={handleUpdateBillContract}
+        onUpdateBillMeterImages={handleUpdateBillMeterImages}
       />
 
       {/* Footer */}

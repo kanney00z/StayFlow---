@@ -10,6 +10,7 @@ import {
 import { Room, UtilityBill, PropertyProfile } from '../../types';
 import { formatCurrency, formatNumber, formatDateThai } from '../../utils/formatters';
 import { SlipViewerModal } from './SlipViewerModal';
+import { MeterPhotoLightboxModal } from './MeterPhotoLightboxModal';
 
 interface RoomBillHistoryModalProps {
   room: Room;
@@ -36,6 +37,7 @@ export const RoomBillHistoryModal: React.FC<RoomBillHistoryModalProps> = ({
   const [searchMonth, setSearchMonth] = useState('');
   const [billToDelete, setBillToDelete] = useState<UtilityBill | null>(null);
   const [selectedSlipBill, setSelectedSlipBill] = useState<UtilityBill | null>(null);
+  const [selectedMeterPhotoBill, setSelectedMeterPhotoBill] = useState<UtilityBill | null>(null);
 
   // Filter bills specifically for this room
   const roomBills = useMemo(() => {
@@ -536,6 +538,17 @@ export const RoomBillHistoryModal: React.FC<RoomBillHistoryModalProps> = ({
                               <div className="text-[10px] text-amber-700 font-mono mt-0.5">
                                 {bill.elecUnits} หน่วย ({formatCurrency(bill.elecAmount)})
                               </div>
+                              {(bill.prevElecMeterImage || bill.currElecMeterImage) && (
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedMeterPhotoBill(bill)}
+                                  className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 text-[10px] font-semibold cursor-pointer transition-colors"
+                                  title="คลิกเพื่อดูรูปมิเตอร์ไฟเดิม-ใหม่"
+                                >
+                                  <ImageIcon className="w-3 h-3" />
+                                  <span>ดูรูปมิเตอร์</span>
+                                </button>
+                              )}
                             </td>
 
                             {/* Water Meters */}
@@ -751,6 +764,20 @@ export const RoomBillHistoryModal: React.FC<RoomBillHistoryModalProps> = ({
           paidDate={selectedSlipBill.paidDate}
           paidMethod={selectedSlipBill.paidMethod}
           slipReference={selectedSlipBill.slipReference}
+        />
+      )}
+
+      {/* Electricity Meter Photo Viewer from Room Bill History */}
+      {selectedMeterPhotoBill && (
+        <MeterPhotoLightboxModal
+          isOpen={!!selectedMeterPhotoBill}
+          onClose={() => setSelectedMeterPhotoBill(null)}
+          roomNumber={selectedMeterPhotoBill.roomNumber}
+          monthYear={selectedMeterPhotoBill.monthYear}
+          prevElecMeter={selectedMeterPhotoBill.prevElecMeter}
+          currElecMeter={selectedMeterPhotoBill.currElecMeter}
+          prevImage={selectedMeterPhotoBill.prevElecMeterImage}
+          currImage={selectedMeterPhotoBill.currElecMeterImage}
         />
       )}
     </>
