@@ -1015,22 +1015,22 @@ export default function App() {
 
   const handleExtendBooking = (
     bookingId: string,
-    addUnits: number,
+    newTotalUnits: number,
     options?: {
       addedAmount?: number;
       paymentStatus?: 'paid' | 'pending';
     }
   ) => {
-    if (!addUnits || addUnits <= 0) return;
+    if (!newTotalUnits || newTotalUnits <= 0) return;
     const curr = latestStateRef.current;
     const targetBooking = curr.bookings.find(b => b.id === bookingId);
     if (!targetBooking) return;
 
     const newCheckOutDate = targetBooking.rentalType === 'monthly'
-      ? addMonthsToDate(targetBooking.checkOutDate, addUnits)
-      : addDaysToDate(targetBooking.checkOutDate, addUnits);
+      ? addMonthsToDate(targetBooking.checkInDate, newTotalUnits)
+      : addDaysToDate(targetBooking.checkInDate, newTotalUnits);
 
-    const addedAmount = options?.addedAmount !== undefined ? Math.max(0, options.addedAmount) : 0;
+    const amountDelta = options?.addedAmount !== undefined ? options.addedAmount : 0;
     const nextStatus = options?.paymentStatus ?? targetBooking.paymentStatus;
 
     const updatedBookings = curr.bookings.map(b => {
@@ -1038,9 +1038,9 @@ export default function App() {
       return {
         ...b,
         checkOutDate: newCheckOutDate,
-        durationUnits: (b.durationUnits || 1) + addUnits,
-        roomRateTotal: (b.roomRateTotal || 0) + addedAmount,
-        totalAmount: (b.totalAmount || 0) + addedAmount,
+        durationUnits: newTotalUnits,
+        roomRateTotal: Math.max(0, (b.roomRateTotal || 0) + amountDelta),
+        totalAmount: Math.max(0, (b.totalAmount || 0) + amountDelta),
         paymentStatus: nextStatus,
       };
     });
@@ -1105,20 +1105,19 @@ export default function App() {
 
   const handleExtendTenant = (
     tenantId: string,
-    addMonths: number,
+    newTotalMonths: number,
     options?: {
       addedAmount?: number;
       paymentStatus?: 'paid' | 'pending';
     }
   ) => {
-    if (!addMonths || addMonths <= 0) return;
+    if (!newTotalMonths || newTotalMonths <= 0) return;
     const curr = latestStateRef.current;
     const targetTenant = curr.tenants.find(t => t.id === tenantId);
     if (!targetTenant) return;
 
-    const baseEndDate = targetTenant.endDate || addMonthsToDate(targetTenant.startDate, 1);
-    const newEndDate = addMonthsToDate(baseEndDate, addMonths);
-    const addedAmount = options?.addedAmount !== undefined ? Math.max(0, options.addedAmount) : 0;
+    const newEndDate = addMonthsToDate(targetTenant.startDate, newTotalMonths);
+    const amountDelta = options?.addedAmount !== undefined ? options.addedAmount : 0;
 
     const updatedTenants = curr.tenants.map(t =>
       t.id === tenantId
@@ -1158,9 +1157,9 @@ export default function App() {
           ? {
               ...b,
               checkOutDate: newEndDate,
-              durationUnits: (b.durationUnits || 1) + addMonths,
-              roomRateTotal: (b.roomRateTotal || 0) + addedAmount,
-              totalAmount: (b.totalAmount || 0) + addedAmount,
+              durationUnits: newTotalMonths,
+              roomRateTotal: Math.max(0, (b.roomRateTotal || 0) + amountDelta),
+              totalAmount: Math.max(0, (b.totalAmount || 0) + amountDelta),
               paymentStatus: nextStatus,
             }
           : b
@@ -1185,6 +1184,27 @@ export default function App() {
     saveTenantsToCloud(updatedTenants);
     if (roomsChanged) saveRoomsToCloud(updatedRooms);
     if (bookingsChanged) saveBookingsToCloud(updatedBookings);
+  };
+
+  const handleUpdateBookingAmount = (
+    bookingId: string,
+    newTotalAmount: number,
+    paymentMethod?: Booking['paymentMethod']
+  ) => {
+    const safeAmount = Math.max(0, Number(newTotalAmount) || 0);
+    const updated = latestStateRef.current.bookings.map(b => {
+      if (b.id !== bookingId) return b;
+      const deposit = b.deposit || 0;
+      const nextRoomRateTotal = safeAmount >= deposit ? safeAmount - deposit : safeAmount;
+      return {
+        ...b,
+        totalAmount: safeAmount,
+        roomRateTotal: nextRoomRateTotal,
+        ...(paymentMethod ? { paymentMethod } : {}),
+      };
+    });
+    commitLocalMutation({ bookings: updated }, [{ action: 'BOOKINGS_UPDATE', data: updated }]);
+    saveBookingsToCloud(updated);
   };
 
   const handleCloudDataSynced = (data: {
@@ -1313,6 +1333,7 @@ export default function App() {
                 onCheckOutTenant={handleCheckOutTenant}
                 onDeleteTenant={handleDeleteTenant}
                 onUpdateBookingStatus={handleUpdateBookingStatus}
+                onUpdateBookingAmount={handleUpdateBookingAmount}
                 onExtendBooking={handleExtendBooking}
                 onExtendTenant={handleExtendTenant}
                 onDeleteBooking={handleDeleteBooking}

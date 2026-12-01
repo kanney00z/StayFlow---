@@ -4,7 +4,7 @@ import {
   Users, CalendarCheck, BedDouble, Plus, Search, 
   Phone, Mail, CheckCircle2, XCircle, Clock, 
   ArrowRight, ShieldCheck, FileText, DollarSign, LogOut, Check,
-  Trash2, AlertTriangle, Sparkles, RefreshCw, Scale, X, CalendarPlus
+  Trash2, AlertTriangle, Sparkles, RefreshCw, Scale, X, CalendarPlus, Pencil
 } from 'lucide-react';
 import { Booking, Tenant, Room, RentalType, PropertyProfile, UtilityBill, LeaseContract } from '../../types';
 import { formatCurrency, formatDateThai, addMonthsToDate, addDaysToDate, isRoomAvailableForDates } from '../../utils/formatters';
@@ -19,6 +19,7 @@ interface BookingTenantListProps {
   onAddBooking: (booking: Booking) => void;
   onCheckOutTenant: (tenantId: string, roomId: string) => void;
   onUpdateBookingStatus: (bookingId: string, status: 'paid' | 'pending' | 'cancelled') => void;
+  onUpdateBookingAmount?: (bookingId: string, newTotalAmount: number, paymentMethod?: Booking['paymentMethod']) => void;
   onExtendBooking?: (bookingId: string, addUnits: number, options?: { addedAmount?: number; paymentStatus?: 'paid' | 'pending' }) => void;
   onExtendTenant?: (tenantId: string, addMonths: number, options?: { addedAmount?: number; paymentStatus?: 'paid' | 'pending' }) => void;
   onDeleteBooking: (bookingId: string) => void;
@@ -37,6 +38,7 @@ export const BookingTenantList: React.FC<BookingTenantListProps> = ({
   onAddBooking,
   onCheckOutTenant,
   onUpdateBookingStatus,
+  onUpdateBookingAmount,
   onExtendBooking,
   onExtendTenant,
   onDeleteBooking,
@@ -61,11 +63,16 @@ export const BookingTenantList: React.FC<BookingTenantListProps> = ({
     | { type: 'tenant'; tenant: Tenant }
     | null
   >(null);
-  const [extendUnits, setExtendUnits] = useState<number>(1);
+  const [extendUnitsInput, setExtendUnitsInput] = useState<string>('');
   const [extendIncludeCharge, setExtendIncludeCharge] = useState<boolean>(true);
   const [extendCustomAmount, setExtendCustomAmount] = useState<number>(0);
   const [extendPaymentStatus, setExtendPaymentStatus] = useState<'paid' | 'pending'>('paid');
   const [extendSuccessBanner, setExtendSuccessBanner] = useState<string | null>(null);
+
+  // Inline booking amount edit state
+  const [editingAmountBookingId, setEditingAmountBookingId] = useState<string | null>(null);
+  const [editingAmountValue, setEditingAmountValue] = useState<string>('');
+  const [editingPaymentMethod, setEditingPaymentMethod] = useState<Booking['paymentMethod']>('promptpay');
 
   // New Booking / Check-in form state
   const [formData, setFormData] = useState({
@@ -160,44 +167,69 @@ export const BookingTenantList: React.FC<BookingTenantListProps> = ({
     return t.monthlyRent || room?.monthlyRate || 0;
   };
 
+  const getTenantCurrentMonths = (t: Tenant): number => {
+    const matchedBooking = bookings.find(
+      b => b.rentalType === 'monthly' && b.paymentStatus !== 'cancelled' && (b.roomId === t.roomId || b.roomNumber === t.roomNumber)
+    );
+    if (matchedBooking?.durationUnits) return matchedBooking.durationUnits;
+    if (t.startDate && t.endDate) {
+      const s = new Date(t.startDate);
+      const e = new Date(t.endDate);
+      if (!isNaN(s.getTime()) && !isNaN(e.getTime())) {
+        const diff = (e.getFullYear() - s.getFullYear()) * 12 + (e.getMonth() - s.getMonth());
+        if (diff > 0) return diff;
+      }
+    }
+    return 1;
+  };
+
   const openExtendBookingModal = (b: Booking) => {
-    const unitRate = getBookingUnitRate(b);
+    const currentDur = b.durationUnits || 1;
     setExtendTarget({ type: 'booking', booking: b });
-    setExtendUnits(1);
+    setExtendUnitsInput(String(currentDur));
     setExtendIncludeCharge(true);
-    setExtendCustomAmount(unitRate);
+    setExtendCustomAmount(0);
     setExtendPaymentStatus(b.paymentStatus === 'pending' ? 'pending' : 'paid');
   };
 
   const openExtendTenantModal = (t: Tenant) => {
-    const unitRate = getTenantUnitRate(t);
+    const currentMonths = getTenantCurrentMonths(t);
     setExtendTarget({ type: 'tenant', tenant: t });
-    setExtendUnits(1);
+    setExtendUnitsInput(String(currentMonths));
     setExtendIncludeCharge(true);
-    setExtendCustomAmount(unitRate);
+    setExtendCustomAmount(0);
     setExtendPaymentStatus('paid');
   };
 
   const handleConfirmExtension = () => {
-    if (!extendTarget || extendUnits <= 0) return;
-    const addedAmount = extendIncludeCharge ? Math.max(0, Number(extendCustomAmount) || 0) : 0;
+    const parsedUnits = parseInt(extendUnitsInput, 10);
+    if (!extendTarget || !parsedUnits || parsedUnits <= 0) return;
+
+    const currentDur = extendTarget.type === 'booking'
+      ? (extendTarget.booking.durationUnits || 1)
+      : getTenantCurrentMonths(extendTarget.tenant);
+    const deltaUnits = parsedUnits - currentDur;
+    const rawAmount = Math.max(0, Number(extendCustomAmount) || 0);
+    const signedDelta = extendIncludeCharge
+      ? (deltaUnits < 0 ? -rawAmount : rawAmount)
+      : 0;
 
     if (extendTarget.type === 'booking' && onExtendBooking) {
       const b = extendTarget.booking;
-      onExtendBooking(b.id, extendUnits, {
-        addedAmount,
+      onExtendBooking(b.id, parsedUnits, {
+        addedAmount: signedDelta,
         paymentStatus: extendPaymentStatus,
       });
       const unitLabel = b.rentalType === 'daily' ? 'คืน' : 'เดือน';
-      setExtendSuccessBanner(`เพิ่มเวลาอยู่ต่อห้อง ${b.roomNumber} (${b.guestName}) อีก ${extendUnits} ${unitLabel} เรียบร้อยแล้ว`);
+      setExtendSuccessBanner(`อัปเดตระยะเวลาห้อง ${b.roomNumber} (${b.guestName}) เป็น ${parsedUnits} ${unitLabel} เรียบร้อยแล้ว`);
       setTimeout(() => setExtendSuccessBanner(null), 5000);
     } else if (extendTarget.type === 'tenant' && onExtendTenant) {
       const t = extendTarget.tenant;
-      onExtendTenant(t.id, extendUnits, {
-        addedAmount,
+      onExtendTenant(t.id, parsedUnits, {
+        addedAmount: signedDelta,
         paymentStatus: extendPaymentStatus,
       });
-      setExtendSuccessBanner(`ต่อสัญญาห้อง ${t.roomNumber} (${t.name}) เพิ่มอีก ${extendUnits} เดือน เรียบร้อยแล้ว`);
+      setExtendSuccessBanner(`อัปเดตสัญญาห้อง ${t.roomNumber} (${t.name}) เป็น ${parsedUnits} เดือน เรียบร้อยแล้ว`);
       setTimeout(() => setExtendSuccessBanner(null), 5000);
     }
 
@@ -392,22 +424,106 @@ export const BookingTenantList: React.FC<BookingTenantListProps> = ({
                                 ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200'
                                 : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200'
                             }`}
-                            title={b.rentalType === 'daily' ? 'ขยายวันอยู่ต่อ' : 'จ่ายค่าเช่าแล้ว / อยู่ต่อ เพิ่มเดือน'}
+                            title={b.rentalType === 'daily' ? 'แก้ไขจำนวนคืน / อยู่ต่อ' : 'แก้ไขจำนวนเดือน / อยู่ต่อ'}
                           >
                             <CalendarPlus className="w-3 h-3" />
-                            <span>{b.rentalType === 'daily' ? '+ เพิ่มวัน' : '+ เพิ่มเดือน'}</span>
+                            <span>{b.rentalType === 'daily' ? 'แก้ไขวัน' : 'แก้ไขเดือน'}</span>
                           </button>
                         )}
                       </div>
                     </td>
 
                     <td className="py-3 px-3 text-right">
-                      <div className="font-mono font-bold text-slate-900 text-sm">
-                        {formatCurrency(b.totalAmount)}
-                      </div>
-                      <span className="text-[10px] text-slate-500">
-                        {b.paymentMethod === 'promptpay' ? 'พร้อมเพย์' : 'โอนเงิน'}
-                      </span>
+                      {editingAmountBookingId === b.id ? (
+                        <div className="inline-flex flex-col items-end gap-1.5">
+                          <div className="flex items-center gap-1">
+                            <span className="text-slate-500 font-mono text-xs">฿</span>
+                            <input
+                              type="number"
+                              min={0}
+                              autoFocus
+                              onFocus={(e) => e.target.select()}
+                              value={editingAmountValue}
+                              onChange={(e) => setEditingAmountValue(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && onUpdateBookingAmount) {
+                                  const num = Math.max(0, Number(editingAmountValue) || 0);
+                                  onUpdateBookingAmount(b.id, num, editingPaymentMethod);
+                                  setEditingAmountBookingId(null);
+                                  setExtendSuccessBanner(`อัปเดตยอดรวมห้อง ${b.roomNumber} (${b.guestName}) เป็น ${formatCurrency(num)} เรียบร้อยแล้ว`);
+                                  setTimeout(() => setExtendSuccessBanner(null), 4000);
+                                } else if (e.key === 'Escape') {
+                                  setEditingAmountBookingId(null);
+                                }
+                              }}
+                              className="w-24 bg-white border border-indigo-400 rounded-lg px-2 py-1 text-right font-mono font-bold text-slate-900 text-xs outline-none focus:ring-2 focus:ring-indigo-200"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (onUpdateBookingAmount) {
+                                  const num = Math.max(0, Number(editingAmountValue) || 0);
+                                  onUpdateBookingAmount(b.id, num, editingPaymentMethod);
+                                  setExtendSuccessBanner(`อัปเดตยอดรวมห้อง ${b.roomNumber} (${b.guestName}) เป็น ${formatCurrency(num)} เรียบร้อยแล้ว`);
+                                  setTimeout(() => setExtendSuccessBanner(null), 4000);
+                                }
+                                setEditingAmountBookingId(null);
+                              }}
+                              className="p-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-md cursor-pointer"
+                              title="บันทึกยอดเงิน"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingAmountBookingId(null)}
+                              className="p-1 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-md cursor-pointer"
+                              title="ยกเลิก"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                          <select
+                            value={editingPaymentMethod}
+                            onChange={(e) => setEditingPaymentMethod(e.target.value as Booking['paymentMethod'])}
+                            className="bg-slate-50 border border-slate-200 rounded-md px-1.5 py-0.5 text-[10px] text-slate-700 outline-none cursor-pointer"
+                          >
+                            <option value="promptpay">พร้อมเพย์</option>
+                            <option value="transfer">โอนเงิน</option>
+                            <option value="cash">เงินสด</option>
+                            <option value="credit_card">บัตรเครดิต</option>
+                          </select>
+                        </div>
+                      ) : (
+                        <div className="inline-flex flex-col items-end">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (!onUpdateBookingAmount) return;
+                              setEditingAmountBookingId(b.id);
+                              setEditingAmountValue(String(b.totalAmount ?? 0));
+                              setEditingPaymentMethod(b.paymentMethod || 'promptpay');
+                            }}
+                            disabled={!onUpdateBookingAmount}
+                            className="group inline-flex items-center gap-1.5 font-mono font-bold text-slate-900 text-sm hover:text-indigo-700 cursor-pointer disabled:cursor-default transition-colors"
+                            title="คลิกเพื่อแก้ไขยอดเงิน"
+                          >
+                            <span>{formatCurrency(b.totalAmount)}</span>
+                            {onUpdateBookingAmount && (
+                              <Pencil className="w-3 h-3 text-slate-400 group-hover:text-indigo-600 transition-colors" />
+                            )}
+                          </button>
+                          <span className="text-[10px] text-slate-500">
+                            {b.paymentMethod === 'promptpay'
+                              ? 'พร้อมเพย์'
+                              : b.paymentMethod === 'cash'
+                                ? 'เงินสด'
+                                : b.paymentMethod === 'credit_card'
+                                  ? 'บัตรเครดิต'
+                                  : 'โอนเงิน'}
+                          </span>
+                        </div>
+                      )}
                     </td>
 
                     <td className="py-3 px-3 text-center">
@@ -427,10 +543,10 @@ export const BookingTenantList: React.FC<BookingTenantListProps> = ({
                             type="button"
                             onClick={() => openExtendBookingModal(b)}
                             className="inline-flex items-center gap-1 px-2.5 py-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-xs font-semibold cursor-pointer transition-colors"
-                            title={b.rentalType === 'daily' ? 'เพิ่มวันอยู่ต่อ' : 'เพิ่มเดือนอยู่ต่อ'}
+                            title={b.rentalType === 'daily' ? 'แก้ไขจำนวนคืนเข้าพัก' : 'แก้ไขจำนวนเดือนเข้าพัก'}
                           >
                             <CalendarPlus className="w-3.5 h-3.5" />
-                            <span>อยู่ต่อ</span>
+                            <span>{b.rentalType === 'daily' ? 'แก้ไขวัน' : 'แก้ไขเดือน'}</span>
                           </button>
                         )}
 
@@ -520,10 +636,10 @@ export const BookingTenantList: React.FC<BookingTenantListProps> = ({
                       type="button"
                       onClick={() => openExtendTenantModal(t)}
                       className="flex items-center gap-1 px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-xl text-xs font-bold transition-all cursor-pointer"
-                      title="ต่อสัญญาอยู่ต่อ / เพิ่มเดือน"
+                      title="แก้ไขจำนวนเดือนสัญญา / อยู่ต่อ"
                     >
                       <CalendarPlus className="w-3.5 h-3.5" />
-                      <span>เพิ่มเดือน</span>
+                      <span>แก้ไขเดือน</span>
                     </button>
                   )}
 
@@ -1118,26 +1234,46 @@ export const BookingTenantList: React.FC<BookingTenantListProps> = ({
           const currentEndDate = isBooking
             ? extendTarget.booking.checkOutDate
             : (extendTarget.tenant.endDate || addMonthsToDate(extendTarget.tenant.startDate, 1));
-          const currentDuration = isBooking ? (extendTarget.booking.durationUnits || 1) : undefined;
-          const safeAddUnits = Math.max(1, extendUnits || 1);
-          const newEndDate = isDaily
-            ? addDaysToDate(currentEndDate, safeAddUnits)
-            : addMonthsToDate(currentEndDate, safeAddUnits);
+          const currentDuration = isBooking
+            ? (extendTarget.booking.durationUnits || 1)
+            : getTenantCurrentMonths(extendTarget.tenant);
+          const parsedUnits = parseInt(extendUnitsInput, 10);
+          const hasValidUnits = Number.isFinite(parsedUnits) && parsedUnits > 0;
+          const deltaUnits = hasValidUnits ? parsedUnits - currentDuration : 0;
+          const isChanged = hasValidUnits && parsedUnits !== currentDuration;
 
-          const presets = isDaily ? [1, 2, 3, 7] : [1, 2, 3, 6, 12];
+          const newEndDate = hasValidUnits
+            ? (isDaily
+                ? addDaysToDate(startDate, parsedUnits)
+                : addMonthsToDate(startDate, parsedUnits))
+            : null;
+
           const targetBookingId = isBooking ? extendTarget.booking.id : undefined;
 
-          const conflictingBooking = bookings.find(other => {
-            if (other.id === targetBookingId || other.paymentStatus === 'cancelled') return false;
-            if (other.roomId !== roomId && other.roomNumber !== roomNumber) return false;
-            if (!other.checkInDate || !other.checkOutDate) return false;
-            return currentEndDate < other.checkOutDate && newEndDate > other.checkInDate;
-          });
+          const conflictingBooking = newEndDate && deltaUnits > 0
+            ? bookings.find(other => {
+                if (other.id === targetBookingId || other.paymentStatus === 'cancelled') return false;
+                if (other.roomId !== roomId && other.roomNumber !== roomNumber) return false;
+                if (!other.checkInDate || !other.checkOutDate) return false;
+                return currentEndDate < other.checkOutDate && newEndDate > other.checkInDate;
+              })
+            : undefined;
 
-          const handlePresetOrUnitsChange = (units: number) => {
-            const validUnits = Math.max(1, units);
-            setExtendUnits(validUnits);
-            setExtendCustomAmount(unitRate * validUnits);
+          const handleUnitsInputChange = (rawVal: string) => {
+            const digitsOnly = rawVal.replace(/[^0-9]/g, '');
+            setExtendUnitsInput(digitsOnly);
+            const num = parseInt(digitsOnly, 10);
+            if (Number.isFinite(num) && num > 0) {
+              const diff = num - currentDuration;
+              setExtendCustomAmount(unitRate * Math.abs(diff));
+              if (diff < 0) {
+                setExtendIncludeCharge(false);
+              } else if (diff > 0) {
+                setExtendIncludeCharge(true);
+              }
+            } else {
+              setExtendCustomAmount(0);
+            }
           };
 
           return (
@@ -1155,7 +1291,7 @@ export const BookingTenantList: React.FC<BookingTenantListProps> = ({
                     </div>
                     <div>
                       <h3 className="text-base font-bold text-slate-900">
-                        {isDaily ? 'เพิ่มวันเข้าพัก / อยู่ต่อ' : 'ต่อสัญญาอยู่ต่อ / เพิ่มเดือน'}
+                        {isDaily ? 'แก้ไขจำนวนคืนเข้าพัก' : 'แก้ไขจำนวนเดือนเข้าพัก'}
                       </h3>
                       <p className="text-xs text-slate-500">
                         ห้อง {roomNumber} • {guestName}
@@ -1176,117 +1312,116 @@ export const BookingTenantList: React.FC<BookingTenantListProps> = ({
                   <div className="flex justify-between items-center text-slate-600">
                     <span>ช่วงเข้าพักเดิม:</span>
                     <span className="font-medium text-slate-800">
-                      {formatDateThai(startDate)} - {formatDateThai(currentEndDate)}
-                      {currentDuration !== undefined && ` (${currentDuration} ${unitLabel})`}
+                      {formatDateThai(startDate)} - {formatDateThai(currentEndDate)} ({currentDuration} {unitLabel})
                     </span>
                   </div>
                   <div className="flex justify-between items-center pt-1.5 border-t border-slate-200/80">
-                    <span className="font-semibold text-emerald-700">วันออกใหม่หลังเพิ่ม:</span>
-                    <span className="font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-lg">
-                      {formatDateThai(newEndDate)}
-                      {currentDuration !== undefined && ` (รวม ${currentDuration + safeAddUnits} ${unitLabel})`}
-                    </span>
+                    <span className="font-semibold text-emerald-700">ช่วงเข้าพักใหม่:</span>
+                    {newEndDate ? (
+                      <span className="font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-lg">
+                        {formatDateThai(startDate)} - {formatDateThai(newEndDate)} ({parsedUnits} {unitLabel})
+                      </span>
+                    ) : (
+                      <span className="text-slate-400 italic">กรุณาระบุจำนวน{unitLabel}ด้านล่าง</span>
+                    )}
                   </div>
                 </div>
 
-                {/* Quick Presets + Custom Input */}
+                {/* Editable Total Months/Days Input */}
                 <div className="space-y-2">
-                  <label className="text-xs font-semibold text-slate-700 block">
-                    จำนวน{unitLabel}ที่ต้องการเพิ่ม
-                  </label>
-                  <div className="flex flex-wrap gap-2">
-                    {presets.map(preset => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => handlePresetOrUnitsChange(preset)}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
-                          safeAddUnits === preset
-                            ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                            : 'bg-slate-50 hover:bg-slate-100 text-slate-700 border-slate-200'
-                        }`}
-                      >
-                        +{preset} {unitLabel}
-                      </button>
-                    ))}
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs font-semibold text-slate-700">
+                      จำนวน{unitLabel}เข้าพัก (แก้ไขได้)
+                    </label>
+                    <span className="text-[11px] text-slate-500">
+                      เดิม {currentDuration} {unitLabel}
+                    </span>
                   </div>
-                  <div className="flex items-center gap-2 pt-1">
-                    <span className="text-xs text-slate-500">หรือระบุเอง:</span>
+                  <div className="flex items-center gap-2.5">
                     <input
                       type="number"
                       min={1}
-                      max={60}
-                      value={extendUnits}
-                      onChange={(e) => handlePresetOrUnitsChange(parseInt(e.target.value, 10) || 1)}
-                      className="w-24 bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 text-xs font-mono font-bold text-slate-900 focus:bg-white focus:border-emerald-500 outline-none"
+                      max={120}
+                      autoFocus
+                      onFocus={(e) => e.target.select()}
+                      placeholder={`ใส่จำนวน${unitLabel} เช่น 1, 2, 6`}
+                      value={extendUnitsInput}
+                      onChange={(e) => handleUnitsInputChange(e.target.value)}
+                      className="flex-1 bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm font-mono font-bold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:bg-white focus:border-emerald-500 outline-none"
                     />
-                    <span className="text-xs text-slate-600">{unitLabel}</span>
+                    <span className="text-xs font-semibold text-slate-700 shrink-0">{unitLabel}</span>
                   </div>
                 </div>
 
-                {/* Rent Amount & Payment Status */}
-                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 space-y-3 text-xs">
-                  <label className="flex items-center gap-2.5 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={extendIncludeCharge}
-                      onChange={(e) => setExtendIncludeCharge(e.target.checked)}
-                      className="w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer"
-                    />
-                    <span className="font-semibold text-slate-800">
-                      บวกค่าเช่าช่วงที่อยู่ต่อเข้าในยอดรวมการจอง
-                    </span>
-                  </label>
+                {/* Rent Amount & Payment Status (shown when months changed) */}
+                {isChanged && (
+                  <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3.5 space-y-3 text-xs">
+                    <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={extendIncludeCharge}
+                        onChange={(e) => setExtendIncludeCharge(e.target.checked)}
+                        className="w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer"
+                      />
+                      <span className="font-semibold text-slate-800">
+                        {deltaUnits > 0
+                          ? `บวกค่าเช่าเพิ่ม (+${deltaUnits} ${unitLabel}) เข้าในยอดรวม`
+                          : `หักลดยอดรวมการจอง (${deltaUnits} ${unitLabel})`}
+                      </span>
+                    </label>
 
-                  {extendIncludeCharge ? (
-                    <div className="space-y-2.5 pl-6">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-600">ค่าเช่าเพิ่ม ({safeAddUnits} {unitLabel}):</span>
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-slate-500 font-mono">฿</span>
-                          <input
-                            type="number"
-                            min={0}
-                            value={extendCustomAmount}
-                            onChange={(e) => setExtendCustomAmount(Math.max(0, Number(e.target.value) || 0))}
-                            className="w-28 bg-white border border-slate-200 rounded-lg px-2.5 py-1 text-right font-mono font-bold text-slate-900 focus:border-emerald-500 outline-none"
-                          />
+                    {extendIncludeCharge ? (
+                      <div className="space-y-2.5 pl-6">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-600">
+                            {deltaUnits > 0 ? `ค่าเช่าเพิ่ม (${deltaUnits} ${unitLabel}):` : `ลดยอดเงิน (${Math.abs(deltaUnits)} ${unitLabel}):`}
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-slate-500 font-mono">{deltaUnits < 0 ? '-฿' : '+฿'}</span>
+                            <input
+                              type="number"
+                              min={0}
+                              value={extendCustomAmount}
+                              onChange={(e) => setExtendCustomAmount(Math.max(0, Number(e.target.value) || 0))}
+                              className="w-28 bg-white border border-slate-200 rounded-lg px-2.5 py-1 text-right font-mono font-bold text-slate-900 focus:border-emerald-500 outline-none"
+                            />
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-600">สถานะชำระเงิน:</span>
+                          <div className="flex gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setExtendPaymentStatus('paid')}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition-colors ${
+                                extendPaymentStatus === 'paid'
+                                  ? 'bg-emerald-600 text-white border-emerald-600'
+                                  : 'bg-white text-slate-600 border-slate-200'
+                              }`}
+                            >
+                              ชำระแล้ว
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setExtendPaymentStatus('pending')}
+                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition-colors ${
+                                extendPaymentStatus === 'pending'
+                                  ? 'bg-amber-500 text-white border-amber-500'
+                                  : 'bg-white text-slate-600 border-slate-200'
+                              }`}
+                            >
+                              รอชำระ
+                            </button>
+                          </div>
                         </div>
                       </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-slate-600">สถานะชำระเงิน:</span>
-                        <div className="flex gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setExtendPaymentStatus('paid')}
-                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition-colors ${
-                              extendPaymentStatus === 'paid'
-                                ? 'bg-emerald-600 text-white border-emerald-600'
-                                : 'bg-white text-slate-600 border-slate-200'
-                            }`}
-                          >
-                            ชำระแล้ว
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setExtendPaymentStatus('pending')}
-                            className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition-colors ${
-                              extendPaymentStatus === 'pending'
-                                ? 'bg-amber-500 text-white border-amber-500'
-                                : 'bg-white text-slate-600 border-slate-200'
-                            }`}
-                          >
-                            รอชำระ
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <p className="text-[11px] text-slate-500 pl-6">
-                      ขยายเฉพาะวันออกและระยะเวลาอยู่ต่อ (ไม่เพิ่มยอดเงินในรายการจอง เช่น เก็บค่าเช่าผ่านบิลรายเดือนแล้ว)
-                    </p>
-                  )}
-                </div>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 pl-6">
+                        แก้ไขเฉพาะวันที่และจำนวน{unitLabel}เข้าพัก (ไม่เปลี่ยนยอดเงินเดิม)
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 {conflictingBooking && (
                   <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-800 text-[11px] flex items-start gap-2">
@@ -1308,10 +1443,11 @@ export const BookingTenantList: React.FC<BookingTenantListProps> = ({
                   <button
                     type="button"
                     onClick={handleConfirmExtension}
-                    className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold rounded-xl text-xs shadow-md shadow-emerald-100 transition-colors cursor-pointer flex items-center justify-center gap-1.5"
+                    disabled={!isChanged}
+                    className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:shadow-none text-white font-semibold rounded-xl text-xs shadow-md shadow-emerald-100 transition-colors cursor-pointer disabled:cursor-not-allowed flex items-center justify-center gap-1.5"
                   >
                     <CalendarPlus className="w-4 h-4" />
-                    <span>ยืนยันเพิ่ม {safeAddUnits} {unitLabel}</span>
+                    <span>{isChanged ? `บันทึกเป็น ${parsedUnits} ${unitLabel}` : `แก้ไขจำนวน${unitLabel}`}</span>
                   </button>
                 </div>
               </motion.div>
