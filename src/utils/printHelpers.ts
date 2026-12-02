@@ -33,8 +33,6 @@ export function printHtmlContent(title: string, htmlBody: string): void {
     }
 
     const printStyles = `
-      @import url('https://fonts.googleapis.com/css2?family=Sarabun:ital,wght@0,300;0,400;0,600;0,700;0,800;1,400&display=swap');
-      
       @page {
         size: A4 portrait;
         margin: 15mm 15mm 15mm 15mm;
@@ -47,7 +45,7 @@ export function printHtmlContent(title: string, htmlBody: string): void {
       }
 
       body {
-        font-family: 'Sarabun', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        font-family: 'Prompt', 'Sarabun', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
         font-size: 13px;
         line-height: 1.6;
         color: #0f172a;

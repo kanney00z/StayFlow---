@@ -1,13 +1,27 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, Suspense, lazy } from 'react';
+import { MotionConfig } from 'motion/react';
 import { Navbar } from './components/Navbar';
 import { AdminDashboard } from './components/admin/AdminDashboard';
-import { RoomManagement } from './components/admin/RoomManagement';
-import { UtilityCalculator } from './components/admin/UtilityCalculator';
-import { BookingTenantList } from './components/admin/BookingTenantList';
-import { AdminSettings } from './components/admin/AdminSettings';
-import { InvoiceModal } from './components/admin/InvoiceModal';
-import { ClientBookingView } from './components/client/ClientBookingView';
 import { CheckCircle2, X } from 'lucide-react';
+
+const RoomManagement = lazy(() =>
+  import('./components/admin/RoomManagement').then((m) => ({ default: m.RoomManagement }))
+);
+const UtilityCalculator = lazy(() =>
+  import('./components/admin/UtilityCalculator').then((m) => ({ default: m.UtilityCalculator }))
+);
+const BookingTenantList = lazy(() =>
+  import('./components/admin/BookingTenantList').then((m) => ({ default: m.BookingTenantList }))
+);
+const AdminSettings = lazy(() =>
+  import('./components/admin/AdminSettings').then((m) => ({ default: m.AdminSettings }))
+);
+const InvoiceModal = lazy(() =>
+  import('./components/admin/InvoiceModal').then((m) => ({ default: m.InvoiceModal }))
+);
+const ClientBookingView = lazy(() =>
+  import('./components/client/ClientBookingView').then((m) => ({ default: m.ClientBookingView }))
+);
 
 import { 
   Room, Tenant, Booking, UtilityRateConfig, 
@@ -85,7 +99,7 @@ export default function App() {
         dailyRate: typeof r.dailyRate === 'number' ? r.dailyRate : 890,
         monthlyRate: typeof r.monthlyRate === 'number' ? r.monthlyRate : 4000,
         depositMonthly: typeof r.depositMonthly === 'number' ? r.depositMonthly : 5000,
-        images: Array.isArray(r.images) && r.images.length > 0 ? r.images : (INITIAL_ROOMS.find(ir => ir.id === r.id)?.images || ['https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&fit=crop&w=1200&q=80']),
+        images: Array.isArray(r.images) && r.images.length > 0 ? r.images : (INITIAL_ROOMS.find(ir => ir.id === r.id)?.images || ['https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&fit=crop&w=800&q=75']),
       }));
     } catch {
       return INITIAL_ROOMS;
@@ -118,30 +132,7 @@ export default function App() {
     }
   }, []);
 
-  // Sync with LocalStorage (Using safeStorage to avoid QuotaExceededError crashes on mobile browsers)
-  useEffect(() => {
-    safeStorage.setItem('stayflow_property', property);
-  }, [property]);
-
-  useEffect(() => {
-    safeStorage.setItem('stayflow_utility_config', utilityConfig);
-  }, [utilityConfig]);
-
-  useEffect(() => {
-    safeStorage.setItem('stayflow_rooms', rooms);
-  }, [rooms]);
-
-  useEffect(() => {
-    safeStorage.setItem('stayflow_tenants', tenants);
-  }, [tenants]);
-
-  useEffect(() => {
-    safeStorage.setItem('stayflow_bookings', bookings);
-  }, [bookings]);
-
-  useEffect(() => {
-    safeStorage.setItem('stayflow_bills', bills);
-  }, [bills]);
+  // LocalStorage persistence is handled atomically inside commitLocalMutation, applyRemoteState, and handleRefreshAllData
 
   // Authoritative sync tracking refs (prevents stale closures, clock-skew, & echo loops)
   const lastLocalSaveTimestamp = useRef<number>(0);
@@ -1299,6 +1290,7 @@ export default function App() {
   const pendingBillsCount = bills.filter(b => b.paymentStatus === 'unpaid').length;
 
   return (
+    <MotionConfig reducedMotion="user">
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col font-['Prompt',sans-serif]">
       {/* Top Main Navigation */}
       <Navbar
@@ -1334,131 +1326,137 @@ export default function App() {
 
       {/* Main Container Body */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8">
-        {currentMode === 'client' ? (
-          <ClientBookingView
-            rooms={rooms}
-            bookings={bookings}
-            tenants={tenants}
-            property={property}
-            onCompleteBooking={handleAddBooking}
-          />
-        ) : (
-          <div>
-            {adminTab === 'dashboard' && (
-              <AdminDashboard
-                rooms={rooms}
-                bookings={bookings}
-                bills={bills}
-                tenants={tenants}
-                property={property}
-                onNavigateTab={setAdminTab}
-                onSelectRoom={(room) => {
-                  setAdminTab('rooms');
-                }}
-                onOpenInvoiceModal={handleOpenInvoiceModal}
-                onNewBookingClick={() => setAdminTab('bookings')}
-                onUpdateRoomMonthlyRate={handleUpdateRoomMonthlyRate}
-                onRefreshData={handleRefreshAllData}
-              />
-            )}
+        <Suspense fallback={<div className="py-16 text-center text-xs text-slate-400">กำลังโหลด...</div>}>
+          {currentMode === 'client' ? (
+            <ClientBookingView
+              rooms={rooms}
+              bookings={bookings}
+              tenants={tenants}
+              property={property}
+              onCompleteBooking={handleAddBooking}
+            />
+          ) : (
+            <div>
+              {adminTab === 'dashboard' && (
+                <AdminDashboard
+                  rooms={rooms}
+                  bookings={bookings}
+                  bills={bills}
+                  tenants={tenants}
+                  property={property}
+                  onNavigateTab={setAdminTab}
+                  onSelectRoom={(room) => {
+                    setAdminTab('rooms');
+                  }}
+                  onOpenInvoiceModal={handleOpenInvoiceModal}
+                  onNewBookingClick={() => setAdminTab('bookings')}
+                  onUpdateRoomMonthlyRate={handleUpdateRoomMonthlyRate}
+                  onRefreshData={handleRefreshAllData}
+                />
+              )}
 
-            {adminTab === 'rooms' && (
-              <RoomManagement
-                rooms={rooms}
-                tenants={tenants}
-                bookings={bookings}
-                onUpdateRoomStatus={handleUpdateRoomStatus}
-                onUpdateRoom={handleUpdateRoom}
-                onAddRoom={handleAddRoom}
-                onDeleteRoom={handleDeleteRoom}
-                onSelectRoomForBill={(room) => {
-                  setAdminTab('utilities');
-                }}
-                bills={bills}
-                property={property}
-                onOpenInvoiceModal={handleOpenInvoiceModal}
-                onUpdateBillStatus={handleUpdateBillStatus}
-                onDeleteBill={handleDeleteBill}
-              />
-            )}
+              {adminTab === 'rooms' && (
+                <RoomManagement
+                  rooms={rooms}
+                  tenants={tenants}
+                  bookings={bookings}
+                  onUpdateRoomStatus={handleUpdateRoomStatus}
+                  onUpdateRoom={handleUpdateRoom}
+                  onAddRoom={handleAddRoom}
+                  onDeleteRoom={handleDeleteRoom}
+                  onSelectRoomForBill={(room) => {
+                    setAdminTab('utilities');
+                  }}
+                  bills={bills}
+                  property={property}
+                  onOpenInvoiceModal={handleOpenInvoiceModal}
+                  onUpdateBillStatus={handleUpdateBillStatus}
+                  onDeleteBill={handleDeleteBill}
+                />
+              )}
 
-            {adminTab === 'utilities' && (
-              <UtilityCalculator
-                rooms={rooms}
-                tenants={tenants}
-                bookings={bookings}
-                utilityConfig={utilityConfig}
-                onUpdateUtilityConfig={handleUpdateUtilityConfig}
-                onUpdateRoomMeters={handleUpdateRoomMeters}
-                onGenerateBill={handleGenerateBill}
-                onDeleteBill={handleDeleteBill}
-                onOpenInvoiceModal={handleOpenInvoiceModal}
-                onUpdateBillStatus={handleUpdateBillStatus}
-                existingBills={bills}
-                property={property}
-              />
-            )}
+              {adminTab === 'utilities' && (
+                <UtilityCalculator
+                  rooms={rooms}
+                  tenants={tenants}
+                  bookings={bookings}
+                  utilityConfig={utilityConfig}
+                  onUpdateUtilityConfig={handleUpdateUtilityConfig}
+                  onUpdateRoomMeters={handleUpdateRoomMeters}
+                  onGenerateBill={handleGenerateBill}
+                  onDeleteBill={handleDeleteBill}
+                  onOpenInvoiceModal={handleOpenInvoiceModal}
+                  onUpdateBillStatus={handleUpdateBillStatus}
+                  existingBills={bills}
+                  property={property}
+                />
+              )}
 
-            {adminTab === 'bookings' && (
-              <BookingTenantList
-                bookings={bookings}
-                tenants={tenants}
-                rooms={rooms}
-                property={property}
-                bills={bills}
-                onAddBooking={handleAddBooking}
-                onCheckOutTenant={handleCheckOutTenant}
-                onDeleteTenant={handleDeleteTenant}
-                onUpdateBookingStatus={handleUpdateBookingStatus}
-                onUpdateBookingAmount={handleUpdateBookingAmount}
-                onExtendBooking={handleExtendBooking}
-                onExtendTenant={handleExtendTenant}
-                onDeleteBooking={handleDeleteBooking}
-                onClearBookings={handleClearBookings}
-                onOpenInvoiceModal={handleOpenInvoiceModal}
-                onUpdateBillContract={handleUpdateBillContract}
-              />
-            )}
+              {adminTab === 'bookings' && (
+                <BookingTenantList
+                  bookings={bookings}
+                  tenants={tenants}
+                  rooms={rooms}
+                  property={property}
+                  bills={bills}
+                  onAddBooking={handleAddBooking}
+                  onCheckOutTenant={handleCheckOutTenant}
+                  onDeleteTenant={handleDeleteTenant}
+                  onUpdateBookingStatus={handleUpdateBookingStatus}
+                  onUpdateBookingAmount={handleUpdateBookingAmount}
+                  onExtendBooking={handleExtendBooking}
+                  onExtendTenant={handleExtendTenant}
+                  onDeleteBooking={handleDeleteBooking}
+                  onClearBookings={handleClearBookings}
+                  onOpenInvoiceModal={handleOpenInvoiceModal}
+                  onUpdateBillContract={handleUpdateBillContract}
+                />
+              )}
 
-            {adminTab === 'settings' && (
-              <AdminSettings
-                property={property}
-                utilityConfig={utilityConfig}
-                rooms={rooms}
-                tenants={tenants}
-                bookings={bookings}
-                bills={bills}
-                onUpdateProperty={handleUpdateProperty}
-                onUpdateUtilityConfig={handleUpdateUtilityConfig}
-                onClearBookings={() => handleClearBookings('all')}
-                onClearBills={handleClearBills}
-                onResetMeters={handleResetMeters}
-                onResetDemoData={handleResetDemoData}
-                onDataSyncedFromCloud={handleCloudDataSynced}
-                isRealtimeConnected={isRealtimeConnected}
-              />
-            )}
-          </div>
-        )}
+              {adminTab === 'settings' && (
+                <AdminSettings
+                  property={property}
+                  utilityConfig={utilityConfig}
+                  rooms={rooms}
+                  tenants={tenants}
+                  bookings={bookings}
+                  bills={bills}
+                  onUpdateProperty={handleUpdateProperty}
+                  onUpdateUtilityConfig={handleUpdateUtilityConfig}
+                  onClearBookings={() => handleClearBookings('all')}
+                  onClearBills={handleClearBills}
+                  onResetMeters={handleResetMeters}
+                  onResetDemoData={handleResetDemoData}
+                  onDataSyncedFromCloud={handleCloudDataSynced}
+                  isRealtimeConnected={isRealtimeConnected}
+                />
+              )}
+            </div>
+          )}
+        </Suspense>
       </main>
 
       {/* Official Invoice & Receipt Modal */}
-      <InvoiceModal
-        bill={selectedBillForInvoice}
-        property={property}
-        bills={bills}
-        rooms={rooms}
-        tenants={tenants}
-        isOpen={isInvoiceModalOpen}
-        onClose={() => {
-          setIsInvoiceModalOpen(false);
-          setSelectedBillForInvoice(null);
-        }}
-        onUpdateStatus={handleUpdateBillStatus}
-        onUpdateBillPayment={handleUpdateBillPayment}
-        onUpdateBillContract={handleUpdateBillContract}
-        onUpdateBillMeterImages={handleUpdateBillMeterImages}
-      />
+      {isInvoiceModalOpen && (
+        <Suspense fallback={null}>
+          <InvoiceModal
+            bill={selectedBillForInvoice}
+            property={property}
+            bills={bills}
+            rooms={rooms}
+            tenants={tenants}
+            isOpen={isInvoiceModalOpen}
+            onClose={() => {
+              setIsInvoiceModalOpen(false);
+              setSelectedBillForInvoice(null);
+            }}
+            onUpdateStatus={handleUpdateBillStatus}
+            onUpdateBillPayment={handleUpdateBillPayment}
+            onUpdateBillContract={handleUpdateBillContract}
+            onUpdateBillMeterImages={handleUpdateBillMeterImages}
+          />
+        </Suspense>
+      )}
 
       {/* Footer */}
       <footer className="no-print bg-white border-t border-slate-200 py-6 text-center text-xs text-slate-500">
@@ -1472,5 +1470,6 @@ export default function App() {
         </div>
       </footer>
     </div>
+    </MotionConfig>
   );
 }

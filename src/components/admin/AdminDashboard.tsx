@@ -1,10 +1,9 @@
-import React, { useState } from 'react';
-import { motion } from 'motion/react';
+import React, { useState, useMemo } from 'react';
 import { 
-  Building2, Users, CreditCard, Droplets, Zap, 
-  DoorClosed, CheckCircle2, Clock, AlertCircle, ArrowUpRight,
+  Building2, CreditCard, Droplets, Zap, 
+  DoorClosed, Clock, ArrowUpRight,
   TrendingUp, FileText, ChevronRight, Plus, CalendarCheck, BedDouble,
-  RefreshCw, Edit3, HelpCircle, Info
+  RefreshCw
 } from 'lucide-react';
 import { Room, Booking, UtilityBill, PropertyProfile, Tenant } from '../../types';
 import { formatCurrency, formatDateThai, getStatusBadgeInfo } from '../../utils/formatters';
@@ -45,26 +44,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [isRefreshingStats, setIsRefreshingStats] = useState<boolean>(false);
 
   // Resolve occupancy for all rooms so stats are 100% synchronized with tenants & bookings
-  const resolvedRooms = rooms.map(room => {
-    const occupant = getRoomOccupant(room, tenants, bookings);
-    const isOccupied = room.status === 'occupied' || Boolean(occupant);
-    const activeTenant = tenants.find(
-      t => (t.roomId === room.id || t.roomNumber === room.number) && t.status !== 'checked_out'
-    );
-    // Determine rent: prioritize active tenant's monthlyRent if available and > 0, otherwise room.monthlyRate
-    const monthlyRent = (activeTenant && typeof activeTenant.monthlyRent === 'number' && activeTenant.monthlyRent > 0)
-      ? activeTenant.monthlyRent
-      : (room.monthlyRate || 0);
+  const resolvedRooms = useMemo(() => {
+    return rooms.map(room => {
+      const occupant = getRoomOccupant(room, tenants, bookings);
+      const isOccupied = room.status === 'occupied' || Boolean(occupant);
+      const activeTenant = tenants.find(
+        t => (t.roomId === room.id || t.roomNumber === room.number) && t.status !== 'checked_out'
+      );
+      const monthlyRent = (activeTenant && typeof activeTenant.monthlyRent === 'number' && activeTenant.monthlyRent > 0)
+        ? activeTenant.monthlyRent
+        : (room.monthlyRate || 0);
 
-    return {
-      room,
-      occupant,
-      isOccupied,
-      activeTenant,
-      monthlyRent,
-      isDaily: occupant?.rentalType === 'daily',
-    };
-  });
+      return {
+        room,
+        occupant,
+        isOccupied,
+        activeTenant,
+        monthlyRent,
+        isDaily: occupant?.rentalType === 'daily',
+      };
+    });
+  }, [rooms, tenants, bookings]);
 
   // Calculations for stats
   const totalRooms = rooms.length;
@@ -72,7 +72,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const availableRooms = resolvedRooms.filter(r => !r.isOccupied && r.room.status === 'available').length;
   const reservedRooms = rooms.filter(r => r.status === 'reserved').length;
   const cleaningRooms = rooms.filter(r => r.status === 'cleaning').length;
-  const maintenanceRooms = rooms.filter(r => r.status === 'maintenance').length;
   const occupancyRate = totalRooms > 0 ? Math.round((occupiedRooms / totalRooms) * 100) : 0;
 
   // Monthly occupied rooms
@@ -80,15 +79,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const totalMonthlyRentProjected = monthlyOccupiedRooms.reduce((sum, r) => sum + r.monthlyRent, 0);
 
   // Latest bill month paid rent calculation
-  const billMonths = Array.from(new Set(bills.map(b => b.monthYear))).sort().reverse();
+  const billMonths = useMemo(() => Array.from(new Set(bills.map(b => b.monthYear))).sort().reverse(), [bills]);
   const latestMonth = billMonths[0] || new Date().toISOString().slice(0, 7);
-  const latestBills = bills.filter(b => b.monthYear === latestMonth);
+  const latestBills = useMemo(() => bills.filter(b => b.monthYear === latestMonth), [bills, latestMonth]);
   const paidRentBillsAmount = latestBills
     .filter(b => b.paymentStatus === 'paid')
     .reduce((sum, b) => sum + (b.roomRentAmount || 0), 0);
 
   // Data formatted for the breakdown modal
-  const breakdownRoomsData = monthlyOccupiedRooms.map(item => {
+  const breakdownRoomsData = useMemo(() => monthlyOccupiedRooms.map(item => {
     const matchingBill = latestBills.find(b => b.roomId === item.room.id || b.roomNumber === item.room.number);
     return {
       room: item.room,
@@ -99,13 +98,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       isPaidThisMonth: matchingBill?.paymentStatus === 'paid',
       billId: matchingBill?.id,
     };
-  });
+  }), [monthlyOccupiedRooms, latestBills]);
 
   const dailyBookingRevenue = bookings
     .filter(b => b.rentalType === 'daily' && b.paymentStatus === 'paid')
     .reduce((sum, b) => sum + b.totalAmount, 0);
 
-  const totalUtilityReceivables = bills.reduce((sum, b) => sum + (b.waterAmount + b.elecAmount), 0);
   const unpaidBills = bills.filter(b => b.paymentStatus === 'unpaid');
   const unpaidAmount = unpaidBills.reduce((sum, b) => sum + b.grandTotal, 0);
 
@@ -121,8 +119,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  // Group rooms by floor
-  const floors = Array.from(new Set<number>(rooms.map(r => Number(r.floor)))).sort((a, b) => a - b);
+  // Group resolved rooms by floor (avoiding duplicate getRoomOccupant work in floor matrix)
+  const floors = useMemo(() => {
+    const floorNumbers = Array.from(new Set<number>(rooms.map(r => Number(r.floor)))).sort((a, b) => a - b);
+    return floorNumbers.map((floorNum) => ({
+      floorNum,
+      items: resolvedRooms.filter((item) => Number(item.room.floor) === floorNum),
+    }));
+  }, [rooms, resolvedRooms]);
 
   return (
     <div className="space-y-6">
@@ -130,7 +134,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-6 rounded-2xl md:rounded-3xl border border-slate-200 shadow-sm">
         <div>
           <div className="flex items-center gap-2 text-xs font-semibold text-indigo-600 uppercase tracking-wider mb-1">
-            <span className="w-2 h-2 rounded-full bg-indigo-600 animate-ping"></span>
+            <span className="w-2 h-2 rounded-full bg-indigo-600 ring-2 ring-indigo-600/20"></span>
             <span>ระบบพร้อมใช้งานแบบเรียลไทม์</span>
           </div>
           <h2 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight">
@@ -173,9 +177,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* 4 Main Stat Metric Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {/* Metric 1: Occupancy Rate */}
-        <motion.div
-          whileHover={{ y: -2 }}
-          className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm hover:shadow-md transition-shadow relative overflow-hidden"
+        <div
+          className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 ease-out relative overflow-hidden"
         >
           <div className="flex justify-between items-start">
             <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">อัตราการเข้าพัก</span>
@@ -198,13 +201,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <span>ว่าง: {availableRooms} ห้อง</span>
             <span>จอง: {reservedRooms} ห้อง</span>
           </div>
-        </motion.div>
+        </div>
 
         {/* Metric 2: Monthly Rent Revenue */}
-        <motion.div
-          whileHover={{ y: -2 }}
+        <div
           onClick={() => setShowRevenueBreakdown(true)}
-          className="bg-white border border-slate-200 hover:border-emerald-300 rounded-2xl p-5 shadow-sm hover:shadow-md transition-all cursor-pointer group relative"
+          className="bg-white border border-slate-200 hover:border-emerald-300 rounded-2xl p-5 shadow-sm hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 ease-out cursor-pointer group relative"
         >
           <div className="flex justify-between items-start">
             <div>
@@ -243,12 +245,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </span>
             )}
           </div>
-        </motion.div>
+        </div>
 
         {/* Metric 3: Daily Bookings Revenue */}
-        <motion.div
-          whileHover={{ y: -2 }}
-          className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm hover:shadow-md transition-shadow"
+        <div
+          className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 ease-out"
         >
           <div className="flex justify-between items-start">
             <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">รายได้จองรายวัน</span>
@@ -264,12 +265,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <p className="text-xs text-slate-500 mt-3 flex items-center gap-1">
             <CalendarCheck className="w-3.5 h-3.5 text-sky-600" /> จากการจองรายวันในรอบสัปดาห์
           </p>
-        </motion.div>
+        </div>
 
         {/* Metric 4: Utility & Pending Bills */}
-        <motion.div
-          whileHover={{ y: -2 }}
-          className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm hover:shadow-md transition-shadow"
+        <div
+          className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 ease-out"
         >
           <div className="flex justify-between items-start">
             <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">บิลค้างชำระ (น้ำ-ไฟ-ค่าเช่า)</span>
@@ -285,7 +285,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <p className="text-xs text-slate-500 mt-3 flex items-center gap-1">
             <Clock className="w-3.5 h-3.5 text-amber-600" /> รอชำระ {unpaidBills.length} ใบแจ้งหนี้
           </p>
-        </motion.div>
+        </div>
       </div>
 
       {/* Visual Interactive Room Status Matrix by Floor */}
@@ -324,78 +324,71 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         {/* Floor Rows */}
         <div className="space-y-6 mt-6">
-          {floors.map((floorNum) => {
-            const floorRooms = rooms.filter(r => r.floor === floorNum);
-            return (
-              <div key={floorNum} className="space-y-3">
-                <div className="flex items-center gap-2 text-xs font-bold text-slate-500 uppercase">
-                  <span className="w-6 h-6 rounded-lg bg-slate-100 flex items-center justify-center text-slate-700 font-mono">
-                    {floorNum}
-                  </span>
-                  <span>ชั้น {floorNum}</span>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
-                  {floorRooms.map((room) => {
-                    const occupant = getRoomOccupant(room, tenants, bookings);
-                    const isOccupied = room.status === 'occupied' || Boolean(occupant);
-                    const badge = getStatusBadgeInfo(isOccupied ? 'occupied' : room.status);
-
-                    return (
-                      <motion.div
-                        key={room.id}
-                        whileHover={{ scale: 1.02 }}
-                        whileTap={{ scale: 0.98 }}
-                        onClick={() => onSelectRoom(room)}
-                        className={`p-3.5 rounded-xl border cursor-pointer transition-all ${badge.color} bg-white shadow-xs hover:shadow-md hover:border-indigo-400 relative flex flex-col justify-between h-32`}
-                      >
-                        <div className="flex justify-between items-start">
-                          <span className="text-lg font-mono font-bold text-slate-900">
-                            {room.number}
-                          </span>
-                          <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
-                            {room.type}
-                          </span>
-                        </div>
-
-                        <div>
-                          {occupant ? (
-                            <div className="space-y-0.5">
-                              <p className="text-xs font-semibold text-slate-900 truncate flex items-center gap-1">
-                                <span>{occupant.name}</span>
-                              </p>
-                              <p className="text-[11px] text-slate-500 font-mono">
-                                {occupant.rentalType === 'daily' 
-                                  ? `รายวัน ${formatCurrency(room.dailyRate || 0)}/คืน` 
-                                  : `ค่าเช่า: ${formatCurrency(room.monthlyRate || 0)}`}
-                              </p>
-                            </div>
-                          ) : (
-                            <div className="space-y-0.5">
-                              <p className="text-xs text-slate-500">{badge.label}</p>
-                              <p className="text-[11px] text-indigo-600 font-mono font-semibold">
-                                รายวัน {formatCurrency(room.dailyRate || 0)}/คืน
-                              </p>
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Quick meter chips */}
-                        <div className="flex items-center justify-between text-[10px] text-slate-500 border-t border-slate-100 pt-1.5 font-mono">
-                          <span className="flex items-center gap-0.5 text-sky-600 font-medium">
-                            <Droplets className="w-2.5 h-2.5" /> {room.currentWaterMeter}
-                          </span>
-                          <span className="flex items-center gap-0.5 text-amber-600 font-medium">
-                            <Zap className="w-2.5 h-2.5" /> {room.currentElecMeter}
-                          </span>
-                        </div>
-                      </motion.div>
-                    );
-                  })}
-                </div>
+          {floors.map(({ floorNum, items }) => (
+            <div key={floorNum} className="space-y-3 cv-auto">
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-500 uppercase">
+                <span className="w-6 h-6 rounded-lg bg-slate-100 flex items-center justify-center text-slate-700 font-mono">
+                  {floorNum}
+                </span>
+                <span>ชั้น {floorNum}</span>
               </div>
-            );
-          })}
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
+                {items.map(({ room, occupant, isOccupied }) => {
+                  const badge = getStatusBadgeInfo(isOccupied ? 'occupied' : room.status);
+
+                  return (
+                    <div
+                      key={room.id}
+                      onClick={() => onSelectRoom(room)}
+                      className={`p-3.5 rounded-xl border cursor-pointer transition-all duration-150 ease-out hover:scale-[1.02] active:scale-[0.98] ${badge.color} bg-white shadow-xs hover:shadow-md hover:border-indigo-400 relative flex flex-col justify-between h-32`}
+                    >
+                      <div className="flex justify-between items-start">
+                        <span className="text-lg font-mono font-bold text-slate-900">
+                          {room.number}
+                        </span>
+                        <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
+                          {room.type}
+                        </span>
+                      </div>
+
+                      <div>
+                        {occupant ? (
+                          <div className="space-y-0.5">
+                            <p className="text-xs font-semibold text-slate-900 truncate flex items-center gap-1">
+                              <span>{occupant.name}</span>
+                            </p>
+                            <p className="text-[11px] text-slate-500 font-mono">
+                              {occupant.rentalType === 'daily' 
+                                ? `รายวัน ${formatCurrency(room.dailyRate || 0)}/คืน` 
+                                : `ค่าเช่า: ${formatCurrency(room.monthlyRate || 0)}`}
+                            </p>
+                          </div>
+                        ) : (
+                          <div className="space-y-0.5">
+                            <p className="text-xs text-slate-500">{badge.label}</p>
+                            <p className="text-[11px] text-indigo-600 font-mono font-semibold">
+                              รายวัน {formatCurrency(room.dailyRate || 0)}/คืน
+                            </p>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Quick meter chips */}
+                      <div className="flex items-center justify-between text-[10px] text-slate-500 border-t border-slate-100 pt-1.5 font-mono">
+                        <span className="flex items-center gap-0.5 text-sky-600 font-medium">
+                          <Droplets className="w-2.5 h-2.5" /> {room.currentWaterMeter}
+                        </span>
+                        <span className="flex items-center gap-0.5 text-amber-600 font-medium">
+                          <Zap className="w-2.5 h-2.5" /> {room.currentElecMeter}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
         </div>
       </div>
 

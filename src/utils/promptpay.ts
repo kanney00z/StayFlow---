@@ -92,6 +92,48 @@ export function generatePromptPayPayload(target: string, amount?: number): strin
 }
 
 /**
+ * Synchronously generates a single merged SVG <path> for PromptPay QR code (zero CDN, zero canvas delay, minimal DOM)
+ */
+export function generatePromptPayQRSvgPath(
+  target: string,
+  amount?: number,
+  margin: number = 2
+): { viewBoxSize: number; path: string } | null {
+  const payload = generatePromptPayPayload(target, amount);
+  if (!payload) return null;
+
+  try {
+    const qr = QRCode.create(payload, { errorCorrectionLevel: 'M' });
+    const moduleCount = qr.modules.size;
+    const data = qr.modules.data;
+    const commands: string[] = [];
+
+    for (let y = 0; y < moduleCount; y++) {
+      let x = 0;
+      while (x < moduleCount) {
+        if (data[y * moduleCount + x]) {
+          let runLength = 1;
+          while (x + runLength < moduleCount && data[y * moduleCount + x + runLength]) {
+            runLength++;
+          }
+          commands.push(`M${x + margin},${y + margin}h${runLength}v1h-${runLength}z`);
+          x += runLength;
+        } else {
+          x++;
+        }
+      }
+    }
+
+    return {
+      viewBoxSize: moduleCount + margin * 2,
+      path: commands.join(''),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Generates a high-quality data URL (Base64 PNG) of the PromptPay QR code
  */
 export async function generatePromptPayQRDataUrl(target: string, amount?: number): Promise<string> {

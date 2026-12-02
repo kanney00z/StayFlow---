@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
-import { motion } from 'motion/react';
-import { ChevronLeft, ChevronRight, ArrowRight, Image as ImageIcon, Lock, CheckCircle2 } from 'lucide-react';
+import { ChevronLeft, ChevronRight, ArrowRight, Lock } from 'lucide-react';
 import { Room, RentalType } from '../../types';
 import { formatCurrency } from '../../utils/formatters';
+import { optimizeCdnImageUrl } from '../../utils/slipHelpers';
 
 interface ClientRoomCardProps {
   room: Room;
@@ -28,9 +28,10 @@ export const ClientRoomCard: React.FC<ClientRoomCardProps> = ({
 }) => {
   const images = (room.images && room.images.length > 0)
     ? room.images
-    : ['https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&fit=crop&w=1200&q=80'];
+    : ['https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&fit=crop&w=800&q=75'];
 
   const [currentImageIndex, setCurrentImageIndex] = useState(0);
+  const activeImageSrc = optimizeCdnImageUrl(images[currentImageIndex], 720, 75);
 
   const nextImage = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -43,20 +44,21 @@ export const ClientRoomCard: React.FC<ClientRoomCardProps> = ({
   };
 
   return (
-    <motion.div
-      whileHover={isAvailable ? { y: -4 } : {}}
-      className={`bg-white border rounded-3xl overflow-hidden flex flex-col justify-between group transition-all ${
+    <div
+      className={`bg-white border rounded-3xl overflow-hidden flex flex-col justify-between group transition-all duration-200 ease-out cv-auto ${
         isAvailable
-          ? 'border-slate-200 shadow-xs hover:shadow-md'
+          ? 'border-slate-200 shadow-xs hover:shadow-md hover:-translate-y-1'
           : 'border-slate-200 bg-slate-50/50 shadow-none opacity-90'
       }`}
     >
       {/* Photo Carousel Preview */}
       <div className="relative h-60 w-full overflow-hidden bg-slate-100">
         <img
-          src={images[currentImageIndex]}
+          src={activeImageSrc}
           alt={`${room.type} ห้อง ${room.number} รูปที่ ${currentImageIndex + 1}`}
-          className={`w-full h-full object-cover transition-transform duration-700 ${
+          loading="lazy"
+          decoding="async"
+          className={`w-full h-full object-cover transition-transform duration-300 ease-out ${
             isAvailable ? 'group-hover:scale-105' : 'grayscale-[20%]'
           }`}
           referrerPolicy="no-referrer"
@@ -65,10 +67,10 @@ export const ClientRoomCard: React.FC<ClientRoomCardProps> = ({
 
         {/* Top Badges */}
         <div className="absolute top-3.5 left-3.5 flex items-center gap-2">
-          <span className="bg-white/95 text-slate-900 font-mono font-bold text-xs px-3 py-1 rounded-xl shadow-sm backdrop-blur-md">
+          <span className="bg-white/95 text-slate-900 font-mono font-bold text-xs px-3 py-1 rounded-xl shadow-sm">
             ห้อง {room.number}
           </span>
-          <span className="bg-black/50 text-white text-[11px] px-2 py-0.5 rounded-lg backdrop-blur-xs">
+          <span className="bg-slate-900/75 text-white text-[11px] px-2 py-0.5 rounded-lg">
             ชั้น {room.floor}
           </span>
         </div>
@@ -76,7 +78,7 @@ export const ClientRoomCard: React.FC<ClientRoomCardProps> = ({
         <div className="absolute top-3.5 right-3.5 flex items-center gap-1.5">
           {isAvailable ? (
             <span className="bg-emerald-600 text-white font-bold text-[11px] px-2.5 py-1 rounded-xl shadow-xs flex items-center gap-1">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-200 animate-pulse"></span>
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-200"></span>
               <span>ว่างพร้อมจอง</span>
             </span>
           ) : (
@@ -96,7 +98,7 @@ export const ClientRoomCard: React.FC<ClientRoomCardProps> = ({
             <button
               type="button"
               onClick={prevImage}
-              className="w-8 h-8 rounded-full bg-black/60 hover:bg-black/85 text-white flex items-center justify-center backdrop-blur-xs transition-transform hover:scale-110 cursor-pointer shadow-md"
+              className="w-8 h-8 rounded-full bg-slate-900/75 hover:bg-slate-900 text-white flex items-center justify-center transition-transform hover:scale-110 cursor-pointer shadow-md"
               title="ดูรูปก่อนหน้า"
             >
               <ChevronLeft className="w-4 h-4" />
@@ -104,7 +106,7 @@ export const ClientRoomCard: React.FC<ClientRoomCardProps> = ({
             <button
               type="button"
               onClick={nextImage}
-              className="w-8 h-8 rounded-full bg-black/60 hover:bg-black/85 text-white flex items-center justify-center backdrop-blur-xs transition-transform hover:scale-110 cursor-pointer shadow-md"
+              className="w-8 h-8 rounded-full bg-slate-900/75 hover:bg-slate-900 text-white flex items-center justify-center transition-transform hover:scale-110 cursor-pointer shadow-md"
               title="ดูรูปถัดไป"
             >
               <ChevronRight className="w-4 h-4" />
@@ -114,7 +116,7 @@ export const ClientRoomCard: React.FC<ClientRoomCardProps> = ({
 
         {/* Image index indicators (dots) */}
         {images.length > 1 && (
-          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 bg-black/40 px-2.5 py-1 rounded-full backdrop-blur-xs">
+          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 flex items-center gap-1.5 bg-slate-900/65 px-2.5 py-1 rounded-full">
             {images.map((_, idx) => (
               <button
                 key={idx}
@@ -132,7 +134,7 @@ export const ClientRoomCard: React.FC<ClientRoomCardProps> = ({
         )}
 
         <div className="absolute bottom-3 left-3 text-white text-xs pointer-events-none">
-          <span className="bg-black/50 px-2 py-0.5 rounded-md backdrop-blur-xs">
+          <span className="bg-slate-900/70 px-2 py-0.5 rounded-md">
             {room.sizeSqm} ตร.ม. • สูงสุด {room.maxGuests} ท่าน
           </span>
         </div>
@@ -206,7 +208,7 @@ export const ClientRoomCard: React.FC<ClientRoomCardProps> = ({
             <button
               type="button"
               onClick={() => onOpenBooking(room)}
-              className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs sm:text-sm font-semibold shadow-md shadow-indigo-100 flex items-center justify-center gap-2 transition-all cursor-pointer"
+              className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs sm:text-sm font-semibold shadow-md shadow-indigo-100 flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
               <span>จองห้องพักทันที</span>
               <ArrowRight className="w-4 h-4" />
@@ -224,6 +226,6 @@ export const ClientRoomCard: React.FC<ClientRoomCardProps> = ({
           )}
         </div>
       </div>
-    </motion.div>
+    </div>
   );
 };

@@ -1,7 +1,7 @@
-import React, { useState, useEffect } from 'react';
-import { Check, Copy, ShieldCheck, Download, RefreshCw, AlertCircle } from 'lucide-react';
+import React, { useState, useMemo } from 'react';
+import { Check, Copy, ShieldCheck, Download, AlertCircle } from 'lucide-react';
 import { formatCurrency } from '../../utils/formatters';
-import { generatePromptPayPayload, generatePromptPayQRDataUrl } from '../../utils/promptpay';
+import { generatePromptPayQRSvgPath, generatePromptPayQRDataUrl } from '../../utils/promptpay';
 import { BankLogo } from './BankLogo';
 
 interface PromptPayQRProps {
@@ -24,39 +24,14 @@ export const PromptPayQR: React.FC<PromptPayQRProps> = ({
   showDownload = true,
 }) => {
   const [copied, setCopied] = useState(false);
-  const [qrDataUrl, setQrDataUrl] = useState<string>('');
-  const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<string | null>(null);
 
-  // Generate real EMVCo PromptPay QR Code
-  useEffect(() => {
-    let isMounted = true;
-    setLoading(true);
-    setError(null);
+  const idToUse = promptPayId || '0812345678';
 
-    async function makeQR() {
-      try {
-        const idToUse = promptPayId || '0812345678';
-        const url = await generatePromptPayQRDataUrl(idToUse, amount);
-        if (isMounted) {
-          setQrDataUrl(url);
-          setLoading(false);
-        }
-      } catch (err) {
-        console.error('Failed to generate real PromptPay QR', err);
-        if (isMounted) {
-          setError('ไม่สามารถสร้าง QR Code ได้');
-          setLoading(false);
-        }
-      }
-    }
-
-    makeQR();
-
-    return () => {
-      isMounted = false;
-    };
-  }, [promptPayId, amount]);
+  // Generate crisp single-path SVG QR synchronously (0ms render, zero CDN request)
+  const qrSvg = useMemo(
+    () => generatePromptPayQRSvgPath(idToUse, amount, 2),
+    [idToUse, amount]
+  );
 
   const handleCopy = () => {
     navigator.clipboard.writeText(promptPayId);
@@ -64,10 +39,11 @@ export const PromptPayQR: React.FC<PromptPayQRProps> = ({
     setTimeout(() => setCopied(false), 2000);
   };
 
-  const handleDownload = () => {
-    if (!qrDataUrl) return;
+  const handleDownload = async () => {
+    const pngUrl = await generatePromptPayQRDataUrl(idToUse, amount);
+    if (!pngUrl) return;
     const link = document.createElement('a');
-    link.href = qrDataUrl;
+    link.href = pngUrl;
     link.download = `PromptPay-QR-${billNumber || 'Payment'}-${amount}THB.png`;
     document.body.appendChild(link);
     link.click();
@@ -95,25 +71,25 @@ export const PromptPayQR: React.FC<PromptPayQRProps> = ({
 
       {/* QR Code Container */}
       <div className="relative p-3.5 bg-white border-2 border-slate-200/90 rounded-2xl shadow-inner mb-3 flex flex-col items-center justify-center min-w-[220px] min-h-[220px]">
-        {loading ? (
-          <div className="w-48 h-48 flex flex-col items-center justify-center text-slate-400 gap-2">
-            <RefreshCw className="w-6 h-6 animate-spin text-indigo-600" />
-            <span className="text-xs">กำลังสร้าง QR Code...</span>
-          </div>
-        ) : error ? (
+        {!qrSvg ? (
           <div className="w-48 h-48 flex flex-col items-center justify-center text-rose-500 gap-2 text-center p-2">
             <AlertCircle className="w-6 h-6" />
-            <span className="text-xs font-semibold">{error}</span>
+            <span className="text-xs font-semibold">ไม่สามารถสร้าง QR Code ได้</span>
           </div>
-        ) : qrDataUrl ? (
+        ) : (
           <div className="relative flex flex-col items-center">
-            {/* Real Scannable QR Code Image */}
+            {/* Instant Crisp Vector QR Code (Single SVG Path) */}
             <div className="p-1 bg-white rounded-xl shadow-xs">
-              <img
-                src={qrDataUrl}
-                alt="PromptPay QR Code"
-                className="w-48 h-48 object-contain rounded-lg"
-              />
+              <svg
+                viewBox={`0 0 ${qrSvg.viewBoxSize} ${qrSvg.viewBoxSize}`}
+                className="w-48 h-48 rounded-lg"
+                shapeRendering="crispEdges"
+                role="img"
+                aria-label="PromptPay QR Code"
+              >
+                <rect width="100%" height="100%" fill="#ffffff" />
+                <path d={qrSvg.path} fill="#000000" />
+              </svg>
             </div>
             
             {/* Center PromptPay TH Badge */}
@@ -123,7 +99,7 @@ export const PromptPayQR: React.FC<PromptPayQRProps> = ({
               </div>
             </div>
           </div>
-        ) : null}
+        )}
 
         <p className="text-[11px] text-slate-600 mt-2 font-medium text-center flex items-center justify-center gap-1">
           <span className="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
@@ -190,7 +166,7 @@ export const PromptPayQR: React.FC<PromptPayQRProps> = ({
           )}
         </div>
 
-        {showDownload && qrDataUrl && (
+        {showDownload && qrSvg && (
           <button
             type="button"
             onClick={handleDownload}

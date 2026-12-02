@@ -1,4 +1,20 @@
-// Helper functions and sample mock slips for payment slip attachment
+export const optimizeCdnImageUrl = (
+  url: string,
+  width: number = 720,
+  quality: number = 75
+): string => {
+  if (!url || !url.includes('images.unsplash.com')) return url;
+  try {
+    const parsed = new URL(url);
+    parsed.searchParams.set('auto', 'format');
+    parsed.searchParams.set('fit', 'crop');
+    parsed.searchParams.set('w', String(width));
+    parsed.searchParams.set('q', String(quality));
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+};
 
 export const fileToBase64 = (file: File): Promise<string> => {
   return new Promise((resolve, reject) => {

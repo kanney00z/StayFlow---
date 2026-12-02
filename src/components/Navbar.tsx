@@ -53,7 +53,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                     className="flex items-center gap-1.5 px-2 py-0.5 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-400 rounded-full text-[10px] font-medium transition-colors cursor-pointer"
                     title={isRealtimeConnected ? 'เชื่อมต่อ Real-Time (Supabase + Server SSE) ทุกเครื่องอัปเดตตรงกันทันที' : 'กำลังเชื่อมต่อ Real-Time Sync...'}
                   >
-                    <span className={`w-1.5 h-1.5 rounded-full ${isRealtimeConnected ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400 animate-pulse'}`}></span>
+                    <span className={`w-1.5 h-1.5 rounded-full ${isRealtimeConnected ? 'bg-emerald-400 ring-2 ring-emerald-400/30' : 'bg-amber-400 ring-2 ring-amber-400/30'}`}></span>
                     <span className="hidden md:inline">{isRealtimeConnected ? 'Real-Time Live' : 'Syncing...'}</span>
                     <span className="md:hidden">Live</span>
                   </button>
@@ -64,7 +64,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                     className="flex items-center gap-1.5 px-2 py-0.5 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-400 rounded-full text-[10px] font-medium transition-colors cursor-pointer"
                     title="เชื่อมต่อ Real-Time ผ่าน Server SSE สำเร็จ"
                   >
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 ring-2 ring-emerald-400/30"></span>
                     <span className="hidden md:inline">Real-Time Live</span>
                     <span className="md:hidden">Live</span>
                   </button>

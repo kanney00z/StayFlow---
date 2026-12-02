@@ -9,6 +9,7 @@ import {
 import { Room, RoomStatus, RoomType, UtilityBill, PropertyProfile, Tenant, Booking } from '../../types';
 import { formatCurrency, getStatusBadgeInfo } from '../../utils/formatters';
 import { getRoomOccupant } from '../../utils/tenantResolver';
+import { optimizeCdnImageUrl } from '../../utils/slipHelpers';
 import { RoomImageManager } from './RoomImageManager';
 import { RoomBillHistoryModal } from './RoomBillHistoryModal';
 
@@ -68,7 +69,7 @@ export const RoomManagement: React.FC<RoomManagementProps> = ({
     sizeSqm: 32,
     bedType: 'เตียงคิงไซส์ 6 ฟุต (King Bed)',
     maxGuests: 2,
-    images: ['https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&fit=crop&w=1200&q=80'],
+    images: ['https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&fit=crop&w=800&q=75'],
     amenities: ['เครื่องปรับอากาศ Inverter', 'Smart TV 50 นิ้ว', 'ตู้เย็น', 'เครื่องทำน้ำอุ่น', 'Wi-Fi 500Mbps'],
     description: 'ห้องพักตกแต่งสไตล์โมเดิร์น เฟอร์นิเจอร์ครบชุด พร้อมระเบียงส่วนตัว',
     previousWaterMeter: 0,
@@ -110,7 +111,7 @@ export const RoomManagement: React.FC<RoomManagementProps> = ({
       maxGuests: Number(newRoomData.maxGuests) || 2,
       images: (newRoomData.images && newRoomData.images.length > 0)
         ? newRoomData.images
-        : ['https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&fit=crop&w=1200&q=80'],
+        : ['https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&fit=crop&w=800&q=75'],
       amenities: newRoomData.amenities || ['แอร์', 'ทีวี', 'ตู้เย็น', 'เครื่องทำน้ำอุ่น'],
       description: newRoomData.description || 'ห้องพักใหม่พร้อมเข้าอยู่',
       previousWaterMeter: Number(newRoomData.previousWaterMeter) || 0,
@@ -151,7 +152,7 @@ export const RoomManagement: React.FC<RoomManagementProps> = ({
               sizeSqm: 32,
               bedType: 'เตียงคิงไซส์ 6 ฟุต (King Bed)',
               maxGuests: 2,
-              images: ['https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&fit=crop&w=1200&q=80'],
+              images: ['https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&fit=crop&w=800&q=75'],
               amenities: ['เครื่องปรับอากาศ Inverter', 'Smart TV 50 นิ้ว', 'ตู้เย็น', 'เครื่องทำน้ำอุ่น', 'Wi-Fi 500Mbps'],
               description: 'ห้องพักตกแต่งสไตล์โมเดิร์น เฟอร์นิเจอร์ครบชุด พร้อมระเบียงส่วนตัว',
               previousWaterMeter: 0,
@@ -234,22 +235,27 @@ export const RoomManagement: React.FC<RoomManagementProps> = ({
           const occupant = getRoomOccupant(room, tenants, bookings);
           const isOccupied = room.status === 'occupied' || Boolean(occupant);
           const badge = getStatusBadgeInfo(isOccupied ? 'occupied' : room.status);
-          const coverImage = room.images && room.images.length > 0
-            ? room.images[0]
-            : 'https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&fit=crop&w=1200&q=80';
+          const coverImage = optimizeCdnImageUrl(
+            room.images && room.images.length > 0
+              ? room.images[0]
+              : 'https://images.unsplash.com/photo-1590490360182-c33d57733427?auto=format&fit=crop&w=800&q=75',
+            640,
+            72
+          );
 
           return (
-            <motion.div
+            <div
               key={room.id}
-              whileHover={{ y: -3 }}
-              className="bg-white border border-slate-200 rounded-3xl overflow-hidden shadow-xs hover:shadow-md transition-all flex flex-col justify-between"
+              className="bg-white border border-slate-200 rounded-3xl overflow-hidden shadow-xs hover:shadow-md hover:-translate-y-0.5 transition-all duration-200 ease-out flex flex-col justify-between cv-auto"
             >
               {/* Room Image Preview */}
               <div className="relative h-44 w-full overflow-hidden bg-slate-100 group">
                 <img
                   src={coverImage}
                   alt={`ห้อง ${room.number}`}
-                  className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+                  loading="lazy"
+                  decoding="async"
+                  className="w-full h-full object-cover transition-transform duration-300 ease-out group-hover:scale-105"
                   referrerPolicy="no-referrer"
                 />
                 <div className="absolute inset-0 bg-gradient-to-t from-slate-900/70 via-transparent to-black/20"></div>
@@ -259,7 +265,7 @@ export const RoomManagement: React.FC<RoomManagementProps> = ({
                   <span className="bg-white/95 text-slate-900 font-mono font-black text-sm px-2.5 py-1 rounded-xl shadow-xs">
                     {room.number}
                   </span>
-                  <span className="text-[11px] font-semibold text-white bg-black/50 px-2 py-0.5 rounded-lg backdrop-blur-xs">
+                  <span className="text-[11px] font-semibold text-white bg-slate-900/75 px-2 py-0.5 rounded-lg">
                     ชั้น {room.floor}
                   </span>
                 </div>
@@ -277,7 +283,7 @@ export const RoomManagement: React.FC<RoomManagementProps> = ({
                     setSelectedRoom(room);
                     setShowImageOnlyModal(true);
                   }}
-                  className="absolute bottom-2.5 right-3 bg-black/60 hover:bg-black/80 text-white text-[11px] font-medium px-2 py-1 rounded-lg backdrop-blur-xs flex items-center gap-1 transition-colors cursor-pointer"
+                  className="absolute bottom-2.5 right-3 bg-slate-900/75 hover:bg-slate-900 text-white text-[11px] font-medium px-2 py-1 rounded-lg flex items-center gap-1 transition-colors cursor-pointer"
                   title="คลิกเพื่อจัดการรูปภาพห้องนี้"
                 >
                   <ImageIcon className="w-3 h-3 text-indigo-300" />
@@ -285,7 +291,7 @@ export const RoomManagement: React.FC<RoomManagementProps> = ({
                 </button>
 
                 <div className="absolute bottom-2.5 left-3 text-white text-xs font-medium">
-                  <span className="bg-black/50 px-2 py-0.5 rounded-md backdrop-blur-xs">
+                  <span className="bg-slate-900/75 px-2 py-0.5 rounded-md">
                     {room.type} • {room.sizeSqm} ตร.ม.
                   </span>
                 </div>
@@ -431,7 +437,7 @@ export const RoomManagement: React.FC<RoomManagementProps> = ({
                   </button>
                 </div>
               </div>
-            </motion.div>
+            </div>
           );
         })}
       </div>

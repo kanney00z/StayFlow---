@@ -9,7 +9,7 @@ interface BankLogoProps {
   showCode?: boolean;
 }
 
-export const BankLogo: React.FC<BankLogoProps> = ({
+export const BankLogo: React.FC<BankLogoProps> = React.memo(({
   bank,
   size = 'md',
   className = '',
@@ -237,4 +237,4 @@ export const BankLogo: React.FC<BankLogoProps> = ({
       )}
     </div>
   );
-};
+});
