@@ -148,7 +148,7 @@ export const SupabaseSettingsSection: React.FC<SupabaseSettingsSectionProps> = (
     setIsPulling(true);
     setTestResult(null);
     try {
-      const data = await fetchAllFromSupabase();
+      const data = await fetchAllFromSupabase({ force: true });
       if (data && onDataSyncedFromCloud) {
         onDataSyncedFromCloud(data);
         setTestResult({

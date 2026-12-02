@@ -38,12 +38,39 @@ let stateVersion: number = typeof inMemoryState?.version === 'number' ? inMemory
 let lastSenderId: string = typeof inMemoryState?.senderId === 'string' ? inMemoryState.senderId : '';
 const sseClients = new Set<Response>();
 
-function persistStateToDisk() {
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let isWritingDisk = false;
+let pendingDiskWrite = false;
+
+async function flushStateToDisk() {
+  if (!inMemoryState) return;
+  if (isWritingDisk) {
+    pendingDiskWrite = true;
+    return;
+  }
+  isWritingDisk = true;
   try {
-    fs.writeFileSync(STATE_FILE, JSON.stringify(inMemoryState, null, 2), 'utf-8');
+    const tmpFile = `${STATE_FILE}.tmp`;
+    const serialized = JSON.stringify(inMemoryState);
+    await fs.promises.writeFile(tmpFile, serialized, 'utf-8');
+    await fs.promises.rename(tmpFile, STATE_FILE);
   } catch (writeErr) {
     console.warn('Could not write state to disk:', writeErr);
+  } finally {
+    isWritingDisk = false;
+    if (pendingDiskWrite) {
+      pendingDiskWrite = false;
+      void flushStateToDisk();
+    }
   }
+}
+
+function persistStateToDisk() {
+  if (persistTimer) clearTimeout(persistTimer);
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    void flushStateToDisk();
+  }, 300);
 }
 
 function broadcastServerSync(eventPayload: { version: number; updatedAt: number; senderId?: string; reason?: string }) {
@@ -95,6 +122,20 @@ app.get('/api/sync/stream', (req: Request, res: Response) => {
 });
 
 app.get('/api/sync/state', (req: Request, res: Response) => {
+  const sinceVersionRaw = req.query.sinceVersion;
+  const sinceVersion = typeof sinceVersionRaw === 'string' ? Number(sinceVersionRaw) : NaN;
+  if (!Number.isNaN(sinceVersion) && sinceVersion >= stateVersion && inMemoryState) {
+    res.json({
+      success: true,
+      unchanged: true,
+      version: stateVersion,
+      updatedAt: inMemoryState?.updatedAt || null,
+      senderId: lastSenderId,
+      serverTime: Date.now()
+    });
+    return;
+  }
+
   res.json({
     success: true,
     data: inMemoryState,
@@ -115,20 +156,23 @@ app.post('/api/sync/state', (req: Request, res: Response) => {
     const updatedAt = Date.now();
     stateVersion += 1;
     lastSenderId = typeof payload.senderId === 'string' ? payload.senderId : '';
+    const { mirrorOnly, ...cleanPayload } = payload;
     inMemoryState = {
       ...inMemoryState,
-      ...payload,
+      ...cleanPayload,
       version: stateVersion,
       senderId: lastSenderId,
       updatedAt
     };
     persistStateToDisk();
-    broadcastServerSync({
-      version: stateVersion,
-      updatedAt,
-      senderId: lastSenderId,
-      reason: 'state_update'
-    });
+    if (!mirrorOnly) {
+      broadcastServerSync({
+        version: stateVersion,
+        updatedAt,
+        senderId: lastSenderId,
+        reason: 'state_update'
+      });
+    }
     res.json({ success: true, version: stateVersion, updatedAt });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });

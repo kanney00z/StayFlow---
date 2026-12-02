@@ -14,10 +14,15 @@ export interface ServerSyncData {
   updatedAt?: number;
   version?: number;
   senderId?: string;
+  unchanged?: boolean;
+  mirrorOnly?: boolean;
 }
 
 // Track whether the hosting environment has an active Node/Express backend supporting /api/sync
 let isServerSyncAvailable: boolean | null = null;
+let inFlightFetchServerPromise: Promise<ServerSyncData | null> | null = null;
+let pendingServerPatch: ServerSyncData | null = null;
+let serverWriteChain: Promise<{ success: boolean; version?: number; updatedAt?: number }> | null = null;
 
 export function isServerSyncSupported(): boolean {
   return isServerSyncAvailable !== false;
@@ -55,27 +60,47 @@ async function parseJsonSafely(res: Response): Promise<{ success: boolean; data?
   }
 }
 
-export async function fetchServerState(): Promise<ServerSyncData | null> {
+export async function fetchServerState(sinceVersion?: number): Promise<ServerSyncData | null> {
   if (isServerSyncAvailable === false) return null;
+  if (inFlightFetchServerPromise) return inFlightFetchServerPromise;
 
-  try {
-    const res = await fetch('/api/sync/state', { cache: 'no-store' });
-    const { success, data: json } = await parseJsonSafely(res);
-    if (!success || !json) return null;
+  const query = typeof sinceVersion === 'number' && sinceVersion > 0
+    ? `?sinceVersion=${encodeURIComponent(String(sinceVersion))}`
+    : '';
 
-    if (json.success && json.data) {
-      return {
-        ...json.data,
-        version: typeof json.version === 'number' ? json.version : json.data.version,
-        updatedAt: json.updatedAt || json.data.updatedAt,
-        senderId: json.senderId || json.data.senderId,
-      };
+  inFlightFetchServerPromise = (async () => {
+    try {
+      const res = await fetch(`/api/sync/state${query}`, { cache: 'no-store' });
+      const { success, data: json } = await parseJsonSafely(res);
+      if (!success || !json) return null;
+
+      if (json.unchanged) {
+        return {
+          unchanged: true,
+          version: typeof json.version === 'number' ? json.version : sinceVersion,
+          updatedAt: json.updatedAt,
+          senderId: json.senderId,
+        };
+      }
+
+      if (json.success && json.data) {
+        return {
+          ...json.data,
+          version: typeof json.version === 'number' ? json.version : json.data.version,
+          updatedAt: json.updatedAt || json.data.updatedAt,
+          senderId: json.senderId || json.data.senderId,
+        };
+      }
+      return null;
+    } catch {
+      isServerSyncAvailable = false;
+      return null;
+    } finally {
+      inFlightFetchServerPromise = null;
     }
-    return null;
-  } catch {
-    isServerSyncAvailable = false;
-    return null;
-  }
+  })();
+
+  return inFlightFetchServerPromise;
 }
 
 export async function saveServerState(
@@ -83,27 +108,47 @@ export async function saveServerState(
 ): Promise<{ success: boolean; version?: number; updatedAt?: number }> {
   if (isServerSyncAvailable === false) return { success: false };
 
-  try {
-    const res = await fetch('/api/sync/state', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(data),
-    });
+  // Coalesce rapid partial updates into a single serialized write queue
+  pendingServerPatch = pendingServerPatch ? { ...pendingServerPatch, ...data } : { ...data };
 
-    const { success, data: json } = await parseJsonSafely(res);
-    if (!success || !json) return { success: false };
-
-    return {
-      success: Boolean(json.success),
-      version: typeof json.version === 'number' ? json.version : undefined,
-      updatedAt: typeof json.updatedAt === 'number' ? json.updatedAt : undefined,
-    };
-  } catch {
-    isServerSyncAvailable = false;
-    return { success: false };
+  if (serverWriteChain) {
+    return serverWriteChain;
   }
+
+  serverWriteChain = (async () => {
+    let lastResult: { success: boolean; version?: number; updatedAt?: number } = { success: false };
+    while (pendingServerPatch) {
+      const batch = pendingServerPatch;
+      pendingServerPatch = null;
+      try {
+        const res = await fetch('/api/sync/state', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(batch),
+        });
+
+        const { success, data: json } = await parseJsonSafely(res);
+        if (!success || !json) {
+          lastResult = { success: false };
+        } else {
+          lastResult = {
+            success: Boolean(json.success),
+            version: typeof json.version === 'number' ? json.version : undefined,
+            updatedAt: typeof json.updatedAt === 'number' ? json.updatedAt : undefined,
+          };
+        }
+      } catch {
+        isServerSyncAvailable = false;
+        lastResult = { success: false };
+      }
+    }
+    serverWriteChain = null;
+    return lastResult;
+  })();
+
+  return serverWriteChain;
 }
 
 export function subscribeToServerSync(

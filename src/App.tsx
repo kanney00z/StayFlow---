@@ -220,11 +220,15 @@ export default function App() {
   };
 
   // Persist a local mutation atomically to localStorage, Server SSE, Supabase Broadcast, and Supabase DB
-  const persistToServer = async (snapshot: typeof latestStateRef.current) => {
+  const persistToServer = async (
+    partialSnapshot: Partial<typeof latestStateRef.current>,
+    options?: { mirrorOnly?: boolean }
+  ) => {
     const res = await saveServerState({
-      ...snapshot,
+      ...partialSnapshot,
       senderId: CLIENT_SESSION_ID,
       updatedAt: Date.now(),
+      ...(options?.mirrorOnly ? { mirrorOnly: true } : {}),
     });
     if (res.success && typeof res.version === 'number') {
       lastServerVersionRef.current = Math.max(lastServerVersionRef.current, res.version);
@@ -283,9 +287,9 @@ export default function App() {
           applyRemoteState(fetchedCloudData);
           lastLocalSaveTimestamp.current = Date.now();
 
-          // Keep Server in sync with authoritative Supabase data if Server was empty
+          // Keep Server in sync with authoritative Supabase data if Server was empty (mirrorOnly prevents echo SSE broadcast)
           if (!serverRes || !Array.isArray(serverRes.rooms) || serverRes.rooms.length === 0) {
-            persistToServer(latestStateRef.current);
+            persistToServer(latestStateRef.current, { mirrorOnly: true });
           }
         }
       }
@@ -297,7 +301,7 @@ export default function App() {
         } else {
           // Seed server with initial state if neither Cloud nor Server had data
           lastLocalSaveTimestamp.current = Date.now();
-          persistToServer(latestStateRef.current);
+          persistToServer(latestStateRef.current, { mirrorOnly: true });
         }
       }
 
@@ -321,9 +325,15 @@ export default function App() {
       if (expectedVersion !== undefined && expectedVersion <= lastServerVersionRef.current) return;
       isPullingServer = true;
       try {
-        const sData = await fetchServerState();
+        const sData = await fetchServerState(lastServerVersionRef.current);
         if (!isMounted || !sData) return;
         const serverVer = typeof sData.version === 'number' ? sData.version : 0;
+        if (sData.unchanged) {
+          if (serverVer > lastServerVersionRef.current) {
+            lastServerVersionRef.current = serverVer;
+          }
+          return;
+        }
         if (serverVer > lastServerVersionRef.current && sData.senderId !== CLIENT_SESSION_ID) {
           lastServerVersionRef.current = serverVer;
           applyRemoteState(sData);
@@ -353,18 +363,29 @@ export default function App() {
       }
     );
 
-    // Lightweight safety check every 15s (using monotonic server version — zero clock skew)
+    // Lightweight version-only check every 45s (returns ~90 bytes when unchanged)
     const fallbackPoll = setInterval(() => {
       pullLatestFromServer();
-    }, 15000);
+    }, 45000);
 
-    // Instant re-sync when switching back to tab or unlocking mobile screen
+    // Throttled re-sync when switching back to tab or unlocking mobile screen
+    let lastFocusSyncAt = 0;
+    let lastCloudFocusSyncAt = 0;
     const handleVisibilityOrFocus = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastFocusSyncAt < 5000) return;
+      lastFocusSyncAt = now;
+
       pullLatestFromServer();
-      if (isSupabaseConfigured() && Date.now() - lastLocalSaveTimestamp.current > 2500) {
+      if (
+        isSupabaseConfigured() &&
+        now - lastLocalSaveTimestamp.current > 3000 &&
+        now - lastCloudFocusSyncAt > 20000
+      ) {
+        lastCloudFocusSyncAt = now;
         fetchAllFromSupabase().then((cloudData) => {
-          if (cloudData && isMounted && Date.now() - lastLocalSaveTimestamp.current > 2500) {
+          if (cloudData && isMounted && Date.now() - lastLocalSaveTimestamp.current > 3000) {
             applyRemoteState(cloudData);
           }
         }).catch(() => {});
@@ -392,18 +413,16 @@ export default function App() {
 
     let cloudRefreshTimer: ReturnType<typeof setTimeout> | null = null;
     const scheduleCloudRefresh = () => {
-      if (Date.now() - lastLocalSaveTimestamp.current < 2500) return;
+      if (Date.now() - lastLocalSaveTimestamp.current < 3000) return;
       if (cloudRefreshTimer) clearTimeout(cloudRefreshTimer);
       cloudRefreshTimer = setTimeout(() => {
-        if (Date.now() - lastLocalSaveTimestamp.current < 2500) return;
-        fetchAllFromSupabase().then((cloudData) => {
+        if (Date.now() - lastLocalSaveTimestamp.current < 3000) return;
+        fetchAllFromSupabase({ force: true }).then((cloudData) => {
           if (cloudData) {
             applyRemoteState(cloudData);
-            // Mirror latest cloud state to local server without echoing back
-            persistToServer(latestStateRef.current);
           }
         }).catch(() => {});
-      }, 250);
+      }, 800);
     };
 
     const channel = supabase.channel('stayflow_live_sync', {
@@ -417,10 +436,9 @@ export default function App() {
         if (!payload || payload.senderId === CLIENT_SESSION_ID) return;
 
         if (payload.action === 'REFRESH_FROM_CLOUD') {
-          fetchAllFromSupabase().then((cloudData) => {
+          fetchAllFromSupabase({ force: true }).then((cloudData) => {
             if (cloudData) {
               applyRemoteState(cloudData);
-              persistToServer(latestStateRef.current);
             }
           }).catch(() => {});
           return;
@@ -441,7 +459,6 @@ export default function App() {
         } else if (payload.action === 'FULL_SYNC' && payload.data) {
           applyRemoteState(payload.data);
         }
-        persistToServer(latestStateRef.current);
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'utility_config' }, (payload: any) => {
         if (Date.now() - lastLocalSaveTimestamp.current < 2500) return;
@@ -546,7 +563,8 @@ export default function App() {
       safeStorage.setItem('stayflow_bills', partial.bills);
     }
 
-    persistToServer(nextSnapshot);
+    // Send ONLY the changed entity slices to server (avoids re-uploading untouched Base64 photos)
+    persistToServer(partial);
     if (broadcasts) {
       broadcasts.forEach(b => notifyRealtimeChange(b.action, b.data));
     }
@@ -584,8 +602,9 @@ export default function App() {
       }
       return r;
     });
+    const changedRoom = updated.find(r => r.id === roomId);
     commitLocalMutation({ rooms: updated }, [{ action: 'ROOMS_UPDATE', data: updated }]);
-    saveRoomsToCloud(updated);
+    if (changedRoom) saveRoomsToCloud([changedRoom]);
   };
 
   const handleUpdateRoom = (updatedRoom: Room) => {
@@ -610,19 +629,23 @@ export default function App() {
     }
     const updated = curr.rooms.map(r => r.id === roomToSave.id ? roomToSave : r);
     commitLocalMutation({ rooms: updated }, [{ action: 'ROOMS_UPDATE', data: updated }]);
-    saveRoomsToCloud(updated);
+    saveRoomsToCloud([roomToSave]);
   };
 
   const handleUpdateRoomMonthlyRate = (roomId: string, newRate: number) => {
     const curr = latestStateRef.current;
     const targetRoom = curr.rooms.find(r => r.id === roomId);
     const updatedRooms = curr.rooms.map(r => r.id === roomId ? { ...r, monthlyRate: newRate } : r);
+    const changedRoom = updatedRooms.find(r => r.id === roomId);
 
     let updatedTenants = curr.tenants;
+    const changedTenants: Tenant[] = [];
     if (targetRoom) {
       updatedTenants = curr.tenants.map(t => {
         if (t.roomId === roomId || t.roomNumber === targetRoom.number) {
-          return { ...t, monthlyRent: newRate };
+          const nextT = { ...t, monthlyRent: newRate };
+          changedTenants.push(nextT);
+          return nextT;
         }
         return t;
       });
@@ -635,24 +658,24 @@ export default function App() {
         ...(targetRoom ? [{ action: 'TENANTS_UPDATE' as const, data: updatedTenants }] : []),
       ]
     );
-    saveRoomsToCloud(updatedRooms);
-    if (targetRoom) {
-      saveTenantsToCloud(updatedTenants);
+    if (changedRoom) saveRoomsToCloud([changedRoom]);
+    if (changedTenants.length > 0) {
+      saveTenantsToCloud(changedTenants);
     }
   };
 
   const handleRefreshAllData = async () => {
     try {
       if (isSupabaseConfigured()) {
-        const cloudData = await fetchAllFromSupabase();
+        const cloudData = await fetchAllFromSupabase({ force: true });
         if (cloudData) {
           applyRemoteState(cloudData);
-          persistToServer(latestStateRef.current);
+          persistToServer(latestStateRef.current, { mirrorOnly: true });
           return;
         }
       }
       const serverData = await fetchServerState();
-      if (serverData) {
+      if (serverData && !serverData.unchanged) {
         if (typeof serverData.version === 'number') {
           lastServerVersionRef.current = Math.max(lastServerVersionRef.current, serverData.version);
         }
@@ -671,11 +694,13 @@ export default function App() {
   const handleAddRoom = (newRoom: Room) => {
     const updated = [newRoom, ...latestStateRef.current.rooms];
     commitLocalMutation({ rooms: updated }, [{ action: 'ROOMS_UPDATE', data: updated }]);
-    saveRoomsToCloud(updated);
+    saveRoomsToCloud([newRoom]);
   };
 
   const handleDeleteRoom = (roomId: string) => {
     const curr = latestStateRef.current;
+    const removedTenants = curr.tenants.filter(t => t.roomId === roomId);
+    const removedBills = curr.bills.filter(b => b.roomId === roomId);
     const updatedRooms = curr.rooms.filter(r => r.id !== roomId);
     const updatedTenants = curr.tenants.filter(t => t.roomId !== roomId);
     const updatedBills = curr.bills.filter(b => b.roomId !== roomId);
@@ -690,8 +715,10 @@ export default function App() {
     );
 
     deleteRoomFromCloud(roomId);
-    saveTenantsToCloud(updatedTenants);
-    saveBillsToCloud(updatedBills);
+    removedTenants.forEach(t => deleteTenantFromCloud(t.id));
+    if (removedBills.length > 0) {
+      clearBillsFromCloud(removedBills.map(b => b.id));
+    }
   };
 
   // Handlers for Meter update
@@ -729,8 +756,9 @@ export default function App() {
       }
       return r;
     });
+    const changedRoom = updated.find(r => r.id === roomId);
     commitLocalMutation({ rooms: updated }, [{ action: 'ROOMS_UPDATE', data: updated }]);
-    saveRoomsToCloud(updated);
+    if (changedRoom) saveRoomsToCloud([changedRoom]);
   };
 
   // Handlers for Bills
@@ -745,7 +773,7 @@ export default function App() {
       updated = [newBill, ...currBills];
     }
     commitLocalMutation({ bills: updated }, [{ action: 'BILLS_UPDATE', data: updated }]);
-    saveBillsToCloud(updated);
+    saveBillsToCloud([newBill]);
   };
 
   const handleDeleteBill = (billId: string) => {
@@ -806,12 +834,12 @@ export default function App() {
       paidDate: status === 'paid' ? new Date().toISOString().replace('T', ' ').slice(0, 16) : undefined 
     } : b);
 
+    const changedBill = updated.find(b => b.id === billId);
     commitLocalMutation({ bills: updated }, [{ action: 'BILLS_UPDATE', data: updated }]);
-    saveBillsToCloud(updated);
+    if (changedBill) saveBillsToCloud([changedBill]);
 
     if (selectedBillForInvoice && selectedBillForInvoice.id === billId) {
-      const updatedBill = updated.find(b => b.id === billId) || null;
-      setSelectedBillForInvoice(updatedBill);
+      setSelectedBillForInvoice(changedBill || null);
     }
   };
 
@@ -837,8 +865,9 @@ export default function App() {
       };
     });
 
+    const changedBill = updated.find(b => b.id === billId);
     commitLocalMutation({ bills: updated }, [{ action: 'BILLS_UPDATE', data: updated }]);
-    saveBillsToCloud(updated);
+    if (changedBill) saveBillsToCloud([changedBill]);
 
     if (selectedBillForInvoice && selectedBillForInvoice.id === billId) {
       setSelectedBillForInvoice(prev => prev ? { ...prev, ...paymentData } : null);
@@ -854,8 +883,9 @@ export default function App() {
       };
     });
 
+    const changedBill = updated.find(b => b.id === billId);
     commitLocalMutation({ bills: updated }, [{ action: 'BILLS_UPDATE', data: updated }]);
-    saveBillsToCloud(updated);
+    if (changedBill) saveBillsToCloud([changedBill]);
 
     if (selectedBillForInvoice && selectedBillForInvoice.id === billId) {
       setSelectedBillForInvoice(prev => prev ? { ...prev, attachedContract: contract } : null);
@@ -884,16 +914,21 @@ export default function App() {
         : b
     );
 
-    const updatedRooms = latestStateRef.current.rooms.map(r =>
-      r.id === targetBill.roomId || r.number === targetBill.roomNumber
-        ? {
-            ...r,
-            prevElecMeterImage: nextPrevImg,
-            currElecMeterImage: nextCurrImg,
-          }
-        : r
-    );
+    const changedRooms: Room[] = [];
+    const updatedRooms = latestStateRef.current.rooms.map(r => {
+      if (r.id === targetBill.roomId || r.number === targetBill.roomNumber) {
+        const nextR = {
+          ...r,
+          prevElecMeterImage: nextPrevImg,
+          currElecMeterImage: nextCurrImg,
+        };
+        changedRooms.push(nextR);
+        return nextR;
+      }
+      return r;
+    });
 
+    const changedBill = updatedBills.find(b => b.id === billId);
     commitLocalMutation(
       { bills: updatedBills, rooms: updatedRooms },
       [
@@ -901,8 +936,8 @@ export default function App() {
         { action: 'ROOMS_UPDATE', data: updatedRooms },
       ]
     );
-    saveBillsToCloud(updatedBills);
-    saveRoomsToCloud(updatedRooms);
+    if (changedBill) saveBillsToCloud([changedBill]);
+    if (changedRooms.length > 0) saveRoomsToCloud(changedRooms);
 
     if (selectedBillForInvoice && selectedBillForInvoice.id === billId) {
       setSelectedBillForInvoice(prev =>
@@ -958,6 +993,7 @@ export default function App() {
           endDate: newTenant.endDate,
         }
       } : r);
+      const changedRoom = updatedRooms.find(r => r.id === newBooking.roomId);
 
       commitLocalMutation(
         { bookings: updatedBookings, tenants: updatedTenants, rooms: updatedRooms },
@@ -967,14 +1003,15 @@ export default function App() {
           { action: 'ROOMS_UPDATE', data: updatedRooms },
         ]
       );
-      saveBookingsToCloud(updatedBookings);
-      saveTenantsToCloud(updatedTenants);
-      saveRoomsToCloud(updatedRooms);
+      saveBookingsToCloud([newBooking]);
+      saveTenantsToCloud([newTenant]);
+      if (changedRoom) saveRoomsToCloud([changedRoom]);
     } else {
       const updatedRooms = curr.rooms.map(r => r.id === newBooking.roomId ? {
         ...r,
         status: 'reserved' as RoomStatus,
       } : r);
+      const changedRoom = updatedRooms.find(r => r.id === newBooking.roomId);
 
       commitLocalMutation(
         { bookings: updatedBookings, rooms: updatedRooms },
@@ -983,8 +1020,8 @@ export default function App() {
           { action: 'ROOMS_UPDATE', data: updatedRooms },
         ]
       );
-      saveBookingsToCloud(updatedBookings);
-      saveRoomsToCloud(updatedRooms);
+      saveBookingsToCloud([newBooking]);
+      if (changedRoom) saveRoomsToCloud([changedRoom]);
     }
   };
 
@@ -994,28 +1031,28 @@ export default function App() {
     const updated = curr.bookings.filter(b => b.id !== bookingId);
 
     let updatedRooms = curr.rooms;
-    let roomChanged = false;
+    let changedRoom: Room | undefined;
     if (bookingToDelete?.roomId) {
       const remainingForRoom = updated.filter(b => b.roomId === bookingToDelete.roomId);
       if (remainingForRoom.length === 0) {
         const roomObj = curr.rooms.find(r => r.id === bookingToDelete.roomId);
         if (roomObj && roomObj.status === 'reserved') {
           updatedRooms = curr.rooms.map(r => r.id === bookingToDelete.roomId ? { ...r, status: 'available' as RoomStatus } : r);
-          roomChanged = true;
+          changedRoom = updatedRooms.find(r => r.id === bookingToDelete.roomId);
         }
       }
     }
 
     commitLocalMutation(
-      { bookings: updated, ...(roomChanged ? { rooms: updatedRooms } : {}) },
+      { bookings: updated, ...(changedRoom ? { rooms: updatedRooms } : {}) },
       [
         { action: 'BOOKINGS_UPDATE', data: updated },
-        ...(roomChanged ? [{ action: 'ROOMS_UPDATE' as const, data: updatedRooms }] : []),
+        ...(changedRoom ? [{ action: 'ROOMS_UPDATE' as const, data: updatedRooms }] : []),
       ]
     );
     deleteBookingFromCloud(bookingId);
-    if (roomChanged) {
-      saveRoomsToCloud(updatedRooms);
+    if (changedRoom) {
+      saveRoomsToCloud([changedRoom]);
     }
   };
 
@@ -1043,6 +1080,7 @@ export default function App() {
       status: 'available' as RoomStatus,
       currentTenant: undefined,
     } : r);
+    const changedRoom = updatedRooms.find(r => r.id === roomId);
 
     commitLocalMutation(
       { tenants: updatedTenants, rooms: updatedRooms },
@@ -1052,7 +1090,7 @@ export default function App() {
       ]
     );
     deleteTenantFromCloud(tenantId);
-    saveRoomsToCloud(updatedRooms);
+    if (changedRoom) saveRoomsToCloud([changedRoom]);
   };
 
   const handleCheckOutTenant = (tenantId: string, roomId: string) => {
@@ -1063,6 +1101,7 @@ export default function App() {
       status: 'cleaning' as RoomStatus,
       currentTenant: undefined,
     } : r);
+    const changedRoom = updatedRooms.find(r => r.id === roomId);
 
     commitLocalMutation(
       { tenants: updatedTenants, rooms: updatedRooms },
@@ -1072,13 +1111,14 @@ export default function App() {
       ]
     );
     deleteTenantFromCloud(tenantId);
-    saveRoomsToCloud(updatedRooms);
+    if (changedRoom) saveRoomsToCloud([changedRoom]);
   };
 
   const handleUpdateBookingStatus = (bookingId: string, status: 'paid' | 'pending' | 'cancelled') => {
     const updated = latestStateRef.current.bookings.map(b => b.id === bookingId ? { ...b, paymentStatus: status } : b);
+    const changedBooking = updated.find(b => b.id === bookingId);
     commitLocalMutation({ bookings: updated }, [{ action: 'BOOKINGS_UPDATE', data: updated }]);
-    saveBookingsToCloud(updated);
+    if (changedBooking) saveBookingsToCloud([changedBooking]);
   };
 
   const handleExtendBooking = (
@@ -1112,11 +1152,12 @@ export default function App() {
         paymentStatus: nextStatus,
       };
     });
+    const changedBooking = updatedBookings.find(b => b.id === bookingId);
 
     let updatedTenants = curr.tenants;
-    let tenantsChanged = false;
+    let changedTenant: Tenant | undefined;
     let updatedRooms = curr.rooms;
-    let roomsChanged = false;
+    let changedRoom: Room | undefined;
 
     if (targetBooking.rentalType === 'monthly') {
       const matchedTenant = curr.tenants.find(
@@ -1133,19 +1174,20 @@ export default function App() {
             ? { ...t, endDate: newCheckOutDate, status: 'active' as const }
             : t
         );
-        tenantsChanged = true;
+        changedTenant = updatedTenants.find(t => t.id === matchedTenant.id);
       }
 
       updatedRooms = curr.rooms.map(r => {
         if ((r.id === targetBooking.roomId || r.number === targetBooking.roomNumber) && r.currentTenant) {
-          roomsChanged = true;
-          return {
+          const nextR = {
             ...r,
             currentTenant: {
               ...r.currentTenant,
               endDate: newCheckOutDate,
             },
           };
+          changedRoom = nextR;
+          return nextR;
         }
         return r;
       });
@@ -1154,21 +1196,21 @@ export default function App() {
     const broadcasts: Array<{ action: RealtimeSyncPayload['action']; data: any }> = [
       { action: 'BOOKINGS_UPDATE', data: updatedBookings },
     ];
-    if (tenantsChanged) broadcasts.push({ action: 'TENANTS_UPDATE', data: updatedTenants });
-    if (roomsChanged) broadcasts.push({ action: 'ROOMS_UPDATE', data: updatedRooms });
+    if (changedTenant) broadcasts.push({ action: 'TENANTS_UPDATE', data: updatedTenants });
+    if (changedRoom) broadcasts.push({ action: 'ROOMS_UPDATE', data: updatedRooms });
 
     commitLocalMutation(
       {
         bookings: updatedBookings,
-        ...(tenantsChanged ? { tenants: updatedTenants } : {}),
-        ...(roomsChanged ? { rooms: updatedRooms } : {}),
+        ...(changedTenant ? { tenants: updatedTenants } : {}),
+        ...(changedRoom ? { rooms: updatedRooms } : {}),
       },
       broadcasts
     );
 
-    saveBookingsToCloud(updatedBookings);
-    if (tenantsChanged) saveTenantsToCloud(updatedTenants);
-    if (roomsChanged) saveRoomsToCloud(updatedRooms);
+    if (changedBooking) saveBookingsToCloud([changedBooking]);
+    if (changedTenant) saveTenantsToCloud([changedTenant]);
+    if (changedRoom) saveRoomsToCloud([changedRoom]);
   };
 
   const handleExtendTenant = (
@@ -1192,18 +1234,20 @@ export default function App() {
         ? { ...t, endDate: newEndDate, status: 'active' as const }
         : t
     );
+    const changedTenant = updatedTenants.find(t => t.id === tenantId);
 
-    let roomsChanged = false;
+    let changedRoom: Room | undefined;
     const updatedRooms = curr.rooms.map(r => {
       if ((r.id === targetTenant.roomId || r.number === targetTenant.roomNumber) && r.currentTenant) {
-        roomsChanged = true;
-        return {
+        const nextR = {
           ...r,
           currentTenant: {
             ...r.currentTenant,
             endDate: newEndDate,
           },
         };
+        changedRoom = nextR;
+        return nextR;
       }
       return r;
     });
@@ -1216,9 +1260,8 @@ export default function App() {
     );
 
     let updatedBookings = curr.bookings;
-    let bookingsChanged = false;
+    let changedBooking: Booking | undefined;
     if (matchedBooking) {
-      bookingsChanged = true;
       const nextStatus = options?.paymentStatus ?? matchedBooking.paymentStatus;
       updatedBookings = curr.bookings.map(b =>
         b.id === matchedBooking.id
@@ -1232,26 +1275,27 @@ export default function App() {
             }
           : b
       );
+      changedBooking = updatedBookings.find(b => b.id === matchedBooking.id);
     }
 
     const broadcasts: Array<{ action: RealtimeSyncPayload['action']; data: any }> = [
       { action: 'TENANTS_UPDATE', data: updatedTenants },
     ];
-    if (roomsChanged) broadcasts.push({ action: 'ROOMS_UPDATE', data: updatedRooms });
-    if (bookingsChanged) broadcasts.push({ action: 'BOOKINGS_UPDATE', data: updatedBookings });
+    if (changedRoom) broadcasts.push({ action: 'ROOMS_UPDATE', data: updatedRooms });
+    if (changedBooking) broadcasts.push({ action: 'BOOKINGS_UPDATE', data: updatedBookings });
 
     commitLocalMutation(
       {
         tenants: updatedTenants,
-        ...(roomsChanged ? { rooms: updatedRooms } : {}),
-        ...(bookingsChanged ? { bookings: updatedBookings } : {}),
+        ...(changedRoom ? { rooms: updatedRooms } : {}),
+        ...(changedBooking ? { bookings: updatedBookings } : {}),
       },
       broadcasts
     );
 
-    saveTenantsToCloud(updatedTenants);
-    if (roomsChanged) saveRoomsToCloud(updatedRooms);
-    if (bookingsChanged) saveBookingsToCloud(updatedBookings);
+    if (changedTenant) saveTenantsToCloud([changedTenant]);
+    if (changedRoom) saveRoomsToCloud([changedRoom]);
+    if (changedBooking) saveBookingsToCloud([changedBooking]);
   };
 
   const handleUpdateBookingAmount = (
@@ -1271,8 +1315,9 @@ export default function App() {
         ...(paymentMethod ? { paymentMethod } : {}),
       };
     });
+    const changedBooking = updated.find(b => b.id === bookingId);
     commitLocalMutation({ bookings: updated }, [{ action: 'BOOKINGS_UPDATE', data: updated }]);
-    saveBookingsToCloud(updated);
+    if (changedBooking) saveBookingsToCloud([changedBooking]);
   };
 
   const handleCloudDataSynced = (data: {
@@ -1284,7 +1329,7 @@ export default function App() {
     bills?: UtilityBill[];
   }) => {
     applyRemoteState(data);
-    persistToServer(latestStateRef.current);
+    persistToServer(latestStateRef.current, { mirrorOnly: true });
   };
 
   const pendingBillsCount = bills.filter(b => b.paymentStatus === 'unpaid').length;

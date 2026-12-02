@@ -28,6 +28,73 @@ const STORAGE_KEY_SUPABASE_KEY = 'stayflow_supabase_key';
 let cachedClient: SupabaseClient | null = null;
 let activeRealtimeChannel: RealtimeChannel | null = null;
 
+// Database load & schema-detection caches (prevents redundant round-trips and stampedes)
+let inFlightFetchAllPromise: Promise<{
+  property?: PropertyProfile;
+  utilityConfig?: UtilityRateConfig;
+  rooms?: Room[];
+  tenants?: Tenant[];
+  bookings?: Booking[];
+  bills?: UtilityBill[];
+} | null> | null = null;
+let lastCloudFetchAt = 0;
+
+let cachedPropertyRowId: string | null = null;
+let propertySchemaMode: 'standard' | 'comprehensive' | null = null;
+let cachedConfigRowId: string | null = null;
+let configSchemaMode: 'standard' | 'comprehensive' | 'minimal' | null = null;
+let roomsSupportsExtendedCols: boolean | null = null;
+let billsSupportsMeterCols: boolean | null = null;
+
+// Per-table pending upsert buffer & write lock (serializes writes + merges rapid edits by ID)
+const pendingEntityMaps: Record<string, Map<string, any>> = {};
+const tableWriteLocks: Record<string, Promise<void>> = {};
+
+function queueEntityUpsert<T extends { id: string }>(
+  tableKey: string,
+  items: T[],
+  flushBatch: (batch: T[]) => Promise<void>
+): Promise<void> {
+  if (!items || items.length === 0) return Promise.resolve();
+  if (!pendingEntityMaps[tableKey]) {
+    pendingEntityMaps[tableKey] = new Map<string, any>();
+  }
+  const map = pendingEntityMaps[tableKey];
+  for (const item of items) {
+    if (item && item.id) {
+      map.set(item.id, item);
+    }
+  }
+
+  const prevLock = tableWriteLocks[tableKey] || Promise.resolve();
+  const nextLock = prevLock
+    .catch(() => {})
+    .then(async () => {
+      const currentMap = pendingEntityMaps[tableKey];
+      if (!currentMap || currentMap.size === 0) return;
+      const batch = Array.from(currentMap.values()) as T[];
+      currentMap.clear();
+      await flushBatch(batch);
+    });
+
+  tableWriteLocks[tableKey] = nextLock;
+  return nextLock;
+}
+
+async function upsertInChunks(
+  supabase: SupabaseClient,
+  table: string,
+  payloads: any[],
+  chunkSize: number = 15
+): Promise<{ error: any }> {
+  for (let i = 0; i < payloads.length; i += chunkSize) {
+    const chunk = payloads.slice(i, i + chunkSize);
+    const { error } = await supabase.from(table).upsert(chunk);
+    if (error) return { error };
+  }
+  return { error: null };
+}
+
 export function setActiveRealtimeChannel(channel: RealtimeChannel | null) {
   activeRealtimeChannel = channel;
 }
@@ -202,6 +269,13 @@ export function saveSupabaseConfig(url: string, anonKey: string): void {
     console.warn('[Supabase] Failed to save config to localStorage:', e);
   }
   cachedClient = null;
+  lastCloudFetchAt = 0;
+  cachedPropertyRowId = null;
+  propertySchemaMode = null;
+  cachedConfigRowId = null;
+  configSchemaMode = null;
+  roomsSupportsExtendedCols = null;
+  billsSupportsMeterCols = null;
 }
 
 /**
@@ -578,7 +652,7 @@ async function fetchSinglePropertySafely(supabase: any) {
   return null;
 }
 
-export async function fetchAllFromSupabase(): Promise<{
+export async function fetchAllFromSupabase(options?: { force?: boolean }): Promise<{
   property?: PropertyProfile;
   utilityConfig?: UtilityRateConfig;
   rooms?: Room[];
@@ -589,22 +663,38 @@ export async function fetchAllFromSupabase(): Promise<{
   const supabase = getSupabase();
   if (!supabase) return null;
 
-  try {
-    const [
-      propData,
-      configData,
-      { data: roomsData },
-      { data: tenantsData },
-      { data: bookingsData },
-      { data: billsData },
-    ] = await Promise.all([
-      fetchSinglePropertySafely(supabase),
-      fetchSingleConfigSafely(supabase),
-      supabase.from('rooms').select('*').order('number', { ascending: true }),
-      supabase.from('tenants').select('*').order('created_at', { ascending: false }),
-      supabase.from('bookings').select('*').order('created_at', { ascending: false }),
-      supabase.from('utility_bills').select('*').order('created_at', { ascending: false }),
-    ]);
+  // Deduplicate concurrent fetches across multiple triggers (focus + visibility + realtime)
+  if (inFlightFetchAllPromise) {
+    return inFlightFetchAllPromise;
+  }
+
+  // Avoid hammering Supabase on rapid background events
+  const now = Date.now();
+  if (!options?.force && now - lastCloudFetchAt < 4000) {
+    return null;
+  }
+
+  inFlightFetchAllPromise = (async () => {
+    try {
+      const [
+        propData,
+        configData,
+        { data: roomsData },
+        { data: tenantsData },
+        { data: bookingsData },
+        { data: billsData },
+      ] = await Promise.all([
+        fetchSinglePropertySafely(supabase),
+        fetchSingleConfigSafely(supabase),
+        supabase.from('rooms').select('*').order('number', { ascending: true }),
+        supabase.from('tenants').select('*').order('created_at', { ascending: false }),
+        supabase.from('bookings').select('*').order('created_at', { ascending: false }),
+        supabase.from('utility_bills').select('*').order('created_at', { ascending: false }),
+      ]);
+
+      lastCloudFetchAt = Date.now();
+      if (propData?.id) cachedPropertyRowId = String(propData.id);
+      if (configData?.id) cachedConfigRowId = String(configData.id);
 
     const result: any = {};
 
@@ -786,10 +876,15 @@ export async function fetchAllFromSupabase(): Promise<{
     }
 
     return result;
-  } catch (err) {
-    console.warn('Could not fetch from Supabase tables (tables may not be created yet):', err);
-    return null;
-  }
+    } catch (err) {
+      console.warn('Could not fetch from Supabase tables (tables may not be created yet):', err);
+      return null;
+    } finally {
+      inFlightFetchAllPromise = null;
+    }
+  })();
+
+  return inFlightFetchAllPromise;
 }
 
 /**
@@ -825,29 +920,54 @@ export async function savePropertyToCloud(property: PropertyProfile): Promise<{ 
       updated_at: new Date().toISOString(),
     };
 
-    // 1. Check existing rows
+    const updateRow = async (rowId: string) => {
+      if (propertySchemaMode === 'comprehensive') {
+        const res = await supabase.from('property_profile').update(payloadComprehensive).eq('id', rowId);
+        if (!res.error) return true;
+        propertySchemaMode = null;
+      }
+      const stdRes = await supabase.from('property_profile').update(payloadStandard).eq('id', rowId);
+      if (!stdRes.error) {
+        propertySchemaMode = 'standard';
+        return true;
+      }
+      const compRes = await supabase.from('property_profile').update(payloadComprehensive).eq('id', rowId);
+      if (!compRes.error) {
+        propertySchemaMode = 'comprehensive';
+        return true;
+      }
+      return false;
+    };
+
+    // Fast path using cached row ID (1 query instead of 2-3)
+    if (cachedPropertyRowId) {
+      const ok = await updateRow(cachedPropertyRowId);
+      if (ok) return { success: true };
+      cachedPropertyRowId = null;
+    }
+
+    // Check existing rows once and cache ID
     const { data: existingRows } = await supabase
       .from('property_profile')
       .select('id');
 
     if (existingRows && existingRows.length > 0) {
-      // Update all rows so no stale row remains
+      cachedPropertyRowId = String(existingRows[0].id);
       for (const row of existingRows) {
-        let { error } = await supabase.from('property_profile').update(payloadStandard).eq('id', row.id);
-        if (error) {
-          await supabase.from('property_profile').update(payloadComprehensive).eq('id', row.id);
-        }
+        await updateRow(String(row.id));
       }
       return { success: true };
     }
 
-    // 2. If no rows exist, try upserting / inserting
-    let { error: upsertErr } = await supabase
+    // If no rows exist, upsert main_property
+    const { error: upsertErr } = await supabase
       .from('property_profile')
       .upsert({ id: 'main_property', ...payloadStandard }, { onConflict: 'id' });
 
     if (upsertErr) {
       await supabase.from('property_profile').insert(payloadStandard);
+    } else {
+      cachedPropertyRowId = 'main_property';
     }
     return { success: true };
   } catch (err) {
@@ -894,32 +1014,62 @@ export async function saveUtilityConfigToCloud(config: UtilityRateConfig): Promi
       common_fee: Number(config.commonFeeMonthly),
     };
 
-    // 1. Check existing rows
+    const updateConfigRow = async (rowId: string) => {
+      if (configSchemaMode === 'comprehensive') {
+        const res = await supabase.from('utility_config').update(payloadComprehensive).eq('id', rowId);
+        if (!res.error) return true;
+        configSchemaMode = null;
+      } else if (configSchemaMode === 'minimal') {
+        const res = await supabase.from('utility_config').update(payloadMinimal).eq('id', rowId);
+        if (!res.error) return true;
+        configSchemaMode = null;
+      }
+
+      const stdRes = await supabase.from('utility_config').update(payloadStandard).eq('id', rowId);
+      if (!stdRes.error) {
+        configSchemaMode = 'standard';
+        return true;
+      }
+      const compRes = await supabase.from('utility_config').update(payloadComprehensive).eq('id', rowId);
+      if (!compRes.error) {
+        configSchemaMode = 'comprehensive';
+        return true;
+      }
+      const minRes = await supabase.from('utility_config').update(payloadMinimal).eq('id', rowId);
+      if (!minRes.error) {
+        configSchemaMode = 'minimal';
+        return true;
+      }
+      return false;
+    };
+
+    // Fast path using cached row ID
+    if (cachedConfigRowId) {
+      const ok = await updateConfigRow(cachedConfigRowId);
+      if (ok) return { success: true };
+      cachedConfigRowId = null;
+    }
+
     const { data: existingRows } = await supabase
       .from('utility_config')
       .select('id');
 
     if (existingRows && existingRows.length > 0) {
-      // Update all rows so no stale row remains
+      cachedConfigRowId = String(existingRows[0].id);
       for (const row of existingRows) {
-        let updateRes = await supabase.from('utility_config').update(payloadStandard).eq('id', row.id);
-        if (updateRes.error) {
-          updateRes = await supabase.from('utility_config').update(payloadComprehensive).eq('id', row.id);
-        }
-        if (updateRes.error) {
-          await supabase.from('utility_config').update(payloadMinimal).eq('id', row.id);
-        }
+        await updateConfigRow(String(row.id));
       }
       return { success: true };
     }
 
-    // 2. If no rows exist, try upsert / insert
     let insertRes = await supabase.from('utility_config').upsert({ id: 'main_config', ...payloadStandard }, { onConflict: 'id' });
     if (insertRes.error) {
       insertRes = await supabase.from('utility_config').insert(payloadStandard);
     }
     if (insertRes.error) {
       insertRes = await supabase.from('utility_config').insert(payloadMinimal);
+    } else {
+      cachedConfigRowId = 'main_config';
     }
 
     return { success: true };
@@ -932,62 +1082,61 @@ export async function saveUtilityConfigToCloud(config: UtilityRateConfig): Promi
 export async function saveTenantsToCloud(tenants: Tenant[]) {
   const supabase = getSupabase();
   if (!supabase || tenants.length === 0) return;
-  try {
-    const payloads = tenants.map(t => ({
-      id: t.id,
-      name: t.name,
-      phone: t.phone,
-      email: t.email || '',
-      id_card: t.idCard,
-      room_number: t.roomNumber,
-      room_id: t.roomId,
-      rental_type: t.rentalType || 'monthly',
-      start_date: t.startDate,
-      end_date: t.endDate || null,
-      deposit_amount: t.depositAmount || 0,
-      monthly_rent: t.monthlyRent || 0,
-      emergency_contact: t.emergencyContact || '',
-      emergency_phone: t.emergencyPhone || '',
-      status: t.status || 'active',
-    }));
-    await supabase.from('tenants').upsert(payloads);
-  } catch (err) {
-    console.warn('Error saving tenants to Supabase:', err);
-  }
+  return queueEntityUpsert('tenants', tenants, async (batch) => {
+    try {
+      const payloads = batch.map(t => ({
+        id: t.id,
+        name: t.name,
+        phone: t.phone,
+        email: t.email || '',
+        id_card: t.idCard,
+        room_number: t.roomNumber,
+        room_id: t.roomId,
+        rental_type: t.rentalType || 'monthly',
+        start_date: t.startDate,
+        end_date: t.endDate || null,
+        deposit_amount: t.depositAmount || 0,
+        monthly_rent: t.monthlyRent || 0,
+        emergency_contact: t.emergencyContact || '',
+        emergency_phone: t.emergencyPhone || '',
+        status: t.status || 'active',
+      }));
+      await upsertInChunks(supabase, 'tenants', payloads, 25);
+    } catch (err) {
+      console.warn('Error saving tenants to Supabase:', err);
+    }
+  });
 }
 
 export async function saveRoomsToCloud(rooms: Room[]) {
   const supabase = getSupabase();
   if (!supabase || rooms.length === 0) return;
-  try {
-    const payloads = rooms.map(r => ({
-      id: r.id,
-      number: r.number,
-      floor: r.floor,
-      type: r.type,
-      rental_type: 'monthly',
-      status: r.status,
-      daily_rate: r.dailyRate,
-      monthly_rate: r.monthlyRate,
-      deposit_monthly: r.depositMonthly,
-      current_water_meter: r.currentWaterMeter,
-      previous_water_meter: r.previousWaterMeter,
-      current_elec_meter: r.currentElecMeter,
-      previous_elec_meter: r.previousElecMeter,
-      prev_elec_meter_image: r.prevElecMeterImage || null,
-      curr_elec_meter_image: r.currElecMeterImage || null,
-      meter_last_updated: r.meterLastUpdated,
-      images: r.images,
-      amenities: r.amenities,
-      current_tenant: r.currentTenant || null,
-      updated_at: new Date().toISOString(),
-    }));
-    const { error } = await supabase.from('rooms').upsert(payloads);
-    if (error) {
-      console.warn('Rooms upsert returned error, attempting resilient fallback format:', error.message);
-      // Fallback: If deposit_monthly or other new column does not exist on user's table,
-      // embed deposit info in amenities array so it is preserved without failure
-      const fallbackPayloads = rooms.map(r => {
+  return queueEntityUpsert('rooms', rooms, async (batch) => {
+    try {
+      const buildExtended = (list: Room[]) => list.map(r => ({
+        id: r.id,
+        number: r.number,
+        floor: r.floor,
+        type: r.type,
+        rental_type: 'monthly',
+        status: r.status,
+        daily_rate: r.dailyRate,
+        monthly_rate: r.monthlyRate,
+        deposit_monthly: r.depositMonthly,
+        current_water_meter: r.currentWaterMeter,
+        previous_water_meter: r.previousWaterMeter,
+        current_elec_meter: r.currentElecMeter,
+        previous_elec_meter: r.previousElecMeter,
+        prev_elec_meter_image: r.prevElecMeterImage || null,
+        curr_elec_meter_image: r.currElecMeterImage || null,
+        meter_last_updated: r.meterLastUpdated,
+        images: r.images,
+        amenities: r.amenities,
+        current_tenant: r.currentTenant || null,
+        updated_at: new Date().toISOString(),
+      }));
+
+      const buildFallback = (list: Room[]) => list.map(r => {
         const cleanAmenities = (r.amenities || []).filter(a => typeof a === 'string' && !a.startsWith('meta:deposit:'));
         cleanAmenities.push(`meta:deposit:${r.depositMonthly}`);
         return {
@@ -1010,48 +1159,64 @@ export async function saveRoomsToCloud(rooms: Room[]) {
           updated_at: new Date().toISOString(),
         };
       });
-      await supabase.from('rooms').upsert(fallbackPayloads);
+
+      if (roomsSupportsExtendedCols === false) {
+        await upsertInChunks(supabase, 'rooms', buildFallback(batch), 12);
+        return;
+      }
+
+      const { error } = await upsertInChunks(supabase, 'rooms', buildExtended(batch), 12);
+      if (error) {
+        roomsSupportsExtendedCols = false;
+        console.warn('Rooms upsert using resilient fallback schema:', error.message);
+        await upsertInChunks(supabase, 'rooms', buildFallback(batch), 12);
+      } else {
+        roomsSupportsExtendedCols = true;
+      }
+    } catch (err) {
+      console.warn('Error saving rooms to Supabase:', err);
     }
-  } catch (err) {
-    console.warn('Error saving rooms to Supabase:', err);
-  }
+  });
 }
 
 export async function saveBookingsToCloud(bookings: Booking[]) {
   const supabase = getSupabase();
   if (!supabase || bookings.length === 0) return;
-  try {
-    const payloads = bookings.map(b => ({
-      id: b.id,
-      booking_code: b.bookingCode,
-      room_id: b.roomId,
-      room_number: b.roomNumber,
-      room_type: b.roomType,
-      guest_name: b.guestName,
-      phone: b.phone,
-      email: b.email,
-      rental_type: b.rentalType,
-      check_in_date: b.checkInDate,
-      check_out_date: b.checkOutDate,
-      duration_days: b.durationUnits || 1,
-      duration_months: b.durationUnits || 1,
-      room_rate_total: b.roomRateTotal,
-      deposit: b.deposit,
-      total_amount: b.totalAmount,
-      payment_status: b.paymentStatus,
-      payment_method: b.paymentMethod,
-      booking_date: b.createdAt ? b.createdAt.split('T')[0] : new Date().toISOString().split('T')[0],
-      note: b.specialRequests || '',
-    }));
-    await supabase.from('bookings').upsert(payloads);
-  } catch (err) {
-    console.warn('Error saving bookings to Supabase:', err);
-  }
+  return queueEntityUpsert('bookings', bookings, async (batch) => {
+    try {
+      const payloads = batch.map(b => ({
+        id: b.id,
+        booking_code: b.bookingCode,
+        room_id: b.roomId,
+        room_number: b.roomNumber,
+        room_type: b.roomType,
+        guest_name: b.guestName,
+        phone: b.phone,
+        email: b.email,
+        rental_type: b.rentalType,
+        check_in_date: b.checkInDate,
+        check_out_date: b.checkOutDate,
+        duration_days: b.durationUnits || 1,
+        duration_months: b.durationUnits || 1,
+        room_rate_total: b.roomRateTotal,
+        deposit: b.deposit,
+        total_amount: b.totalAmount,
+        payment_status: b.paymentStatus,
+        payment_method: b.paymentMethod,
+        booking_date: b.createdAt ? b.createdAt.split('T')[0] : new Date().toISOString().split('T')[0],
+        note: b.specialRequests || '',
+      }));
+      await upsertInChunks(supabase, 'bookings', payloads, 25);
+    } catch (err) {
+      console.warn('Error saving bookings to Supabase:', err);
+    }
+  });
 }
 
 export async function deleteBookingFromCloud(bookingId: string) {
   const supabase = getSupabase();
   if (!supabase) return;
+  pendingEntityMaps['bookings']?.delete(bookingId);
   try {
     await supabase.from('bookings').delete().eq('id', bookingId);
   } catch (err) {
@@ -1062,6 +1227,7 @@ export async function deleteBookingFromCloud(bookingId: string) {
 export async function clearBookingsFromCloud(bookingIds?: string[]) {
   const supabase = getSupabase();
   if (!supabase) return;
+  pendingEntityMaps['bookings']?.clear();
   try {
     if (bookingIds && bookingIds.length > 0) {
       await supabase.from('bookings').delete().in('id', bookingIds);
@@ -1076,6 +1242,7 @@ export async function clearBookingsFromCloud(bookingIds?: string[]) {
 export async function deleteTenantFromCloud(tenantId: string) {
   const supabase = getSupabase();
   if (!supabase) return;
+  pendingEntityMaps['tenants']?.delete(tenantId);
   try {
     await supabase.from('tenants').delete().eq('id', tenantId);
   } catch (err) {
@@ -1086,6 +1253,7 @@ export async function deleteTenantFromCloud(tenantId: string) {
 export async function deleteRoomFromCloud(roomId: string) {
   const supabase = getSupabase();
   if (!supabase) return;
+  pendingEntityMaps['rooms']?.delete(roomId);
   try {
     await supabase.from('rooms').delete().eq('id', roomId);
   } catch (err) {
@@ -1096,6 +1264,7 @@ export async function deleteRoomFromCloud(roomId: string) {
 export async function deleteBillFromCloud(billId: string) {
   const supabase = getSupabase();
   if (!supabase) return;
+  pendingEntityMaps['bills']?.delete(billId);
   try {
     await supabase.from('utility_bills').delete().eq('id', billId);
   } catch (err) {
@@ -1106,6 +1275,7 @@ export async function deleteBillFromCloud(billId: string) {
 export async function clearBillsFromCloud(billIds?: string[]) {
   const supabase = getSupabase();
   if (!supabase) return;
+  pendingEntityMaps['bills']?.clear();
   try {
     if (billIds && billIds.length > 0) {
       await supabase.from('utility_bills').delete().in('id', billIds);
@@ -1120,57 +1290,69 @@ export async function clearBillsFromCloud(billIds?: string[]) {
 export async function saveBillsToCloud(bills: UtilityBill[]) {
   const supabase = getSupabase();
   if (!supabase || bills.length === 0) return;
-  try {
-    const basePayloads = bills.map(b => ({
-      id: b.id,
-      bill_number: b.billNumber,
-      room_id: b.roomId,
-      room_number: b.roomNumber,
-      tenant_name: b.tenantName,
-      tenant_phone: b.tenantPhone,
-      month_year: b.monthYear,
-      billing_date: b.billingDate,
-      due_date: b.dueDate,
-      room_rent_amount: b.roomRentAmount,
-      prev_water_meter: b.prevWaterMeter,
-      curr_water_meter: b.currWaterMeter,
-      water_units: b.waterUnits,
-      water_rate: b.waterRate,
-      water_amount: b.waterAmount,
-      prev_elec_meter: b.prevElecMeter,
-      curr_elec_meter: b.currElecMeter,
-      elec_units: b.elecUnits,
-      elec_rate: b.elecRate,
-      elec_amount: b.elecAmount,
-      common_fee: b.commonFee,
-      internet_fee: b.internetFee,
-      parking_fee: b.parkingFee,
-      trash_fee: b.trashFee,
-      other_fees: b.otherFees,
-      other_fees_note: b.otherFeesNote,
-      subtotal: b.subtotal,
-      discount: b.discount,
-      grand_total: b.grandTotal,
-      payment_status: b.paymentStatus,
-      paid_amount: b.paidAmount,
-      remaining_balance: b.remainingBalance,
-      paid_date: b.paidDate,
-      paid_method: b.paidMethod,
-      slip_image: b.slipImage,
-      attached_contract: b.attachedContract,
-    }));
-    const fullPayloads = bills.map((b, i) => ({
-      ...basePayloads[i],
-      prev_elec_meter_image: b.prevElecMeterImage || null,
-      curr_elec_meter_image: b.currElecMeterImage || null,
-    }));
-    const { error } = await supabase.from('utility_bills').upsert(fullPayloads);
-    if (error) {
-      await supabase.from('utility_bills').upsert(basePayloads);
+  return queueEntityUpsert('bills', bills, async (batch) => {
+    try {
+      const buildBase = (list: UtilityBill[]) => list.map(b => ({
+        id: b.id,
+        bill_number: b.billNumber,
+        room_id: b.roomId,
+        room_number: b.roomNumber,
+        tenant_name: b.tenantName,
+        tenant_phone: b.tenantPhone,
+        month_year: b.monthYear,
+        billing_date: b.billingDate,
+        due_date: b.dueDate,
+        room_rent_amount: b.roomRentAmount,
+        prev_water_meter: b.prevWaterMeter,
+        curr_water_meter: b.currWaterMeter,
+        water_units: b.waterUnits,
+        water_rate: b.waterRate,
+        water_amount: b.waterAmount,
+        prev_elec_meter: b.prevElecMeter,
+        curr_elec_meter: b.currElecMeter,
+        elec_units: b.elecUnits,
+        elec_rate: b.elecRate,
+        elec_amount: b.elecAmount,
+        common_fee: b.commonFee,
+        internet_fee: b.internetFee,
+        parking_fee: b.parkingFee,
+        trash_fee: b.trashFee,
+        other_fees: b.otherFees,
+        other_fees_note: b.otherFeesNote,
+        subtotal: b.subtotal,
+        discount: b.discount,
+        grand_total: b.grandTotal,
+        payment_status: b.paymentStatus,
+        paid_amount: b.paidAmount,
+        remaining_balance: b.remainingBalance,
+        paid_date: b.paidDate,
+        paid_method: b.paidMethod,
+        slip_image: b.slipImage,
+        attached_contract: b.attachedContract,
+      }));
+
+      if (billsSupportsMeterCols === false) {
+        await upsertInChunks(supabase, 'utility_bills', buildBase(batch), 8);
+        return;
+      }
+
+      const fullPayloads = buildBase(batch).map((base, i) => ({
+        ...base,
+        prev_elec_meter_image: batch[i].prevElecMeterImage || null,
+        curr_elec_meter_image: batch[i].currElecMeterImage || null,
+      }));
+
+      const { error } = await upsertInChunks(supabase, 'utility_bills', fullPayloads, 8);
+      if (error) {
+        billsSupportsMeterCols = false;
+        await upsertInChunks(supabase, 'utility_bills', buildBase(batch), 8);
+      } else {
+        billsSupportsMeterCols = true;
+      }
+    } catch (err) {
+      console.warn('Error saving bills to Supabase:', err);
     }
-  } catch (err) {
-    console.warn('Error saving bills to Supabase:', err);
-  }
+  });
 }
 
 /**
@@ -1261,7 +1443,7 @@ export async function syncAllToSupabase(data: {
           current_tenant: r.currentTenant || null,
           updated_at: new Date().toISOString(),
         }));
-        const { error } = await supabase.from('rooms').upsert(roomPayloads);
+        const { error } = await upsertInChunks(supabase, 'rooms', roomPayloads, 12);
         if (error) {
           console.warn('Rooms upsert in export returned error, attempting fallback:', error.message);
           const fallbackPayloads = data.rooms.map(r => {
@@ -1287,7 +1469,7 @@ export async function syncAllToSupabase(data: {
               updated_at: new Date().toISOString(),
             };
           });
-          const { error: fallbackError } = await supabase.from('rooms').upsert(fallbackPayloads);
+          const { error: fallbackError } = await upsertInChunks(supabase, 'rooms', fallbackPayloads, 12);
           if (fallbackError) throw fallbackError;
         }
         savedRooms = data.rooms.length;
@@ -1316,7 +1498,7 @@ export async function syncAllToSupabase(data: {
           emergency_phone: t.emergencyPhone || '',
           status: t.status || 'active',
         }));
-        const { error } = await supabase.from('tenants').upsert(tenantPayloads);
+        const { error } = await upsertInChunks(supabase, 'tenants', tenantPayloads, 25);
         if (error) throw error;
         savedTenants = data.tenants.length;
       } catch (e: any) {
@@ -1349,7 +1531,7 @@ export async function syncAllToSupabase(data: {
           booking_date: b.createdAt ? b.createdAt.split('T')[0] : new Date().toISOString().split('T')[0],
           note: b.specialRequests || '',
         }));
-        const { error } = await supabase.from('bookings').upsert(bookingPayloads);
+        const { error } = await upsertInChunks(supabase, 'bookings', bookingPayloads, 25);
         if (error) throw error;
         savedBookings = data.bookings.length;
       } catch (e: any) {
@@ -1403,9 +1585,9 @@ export async function syncAllToSupabase(data: {
           prev_elec_meter_image: b.prevElecMeterImage || null,
           curr_elec_meter_image: b.currElecMeterImage || null,
         }));
-        let { error } = await supabase.from('utility_bills').upsert(fullBillPayloads);
+        let { error } = await upsertInChunks(supabase, 'utility_bills', fullBillPayloads, 8);
         if (error) {
-          const fallbackRes = await supabase.from('utility_bills').upsert(baseBillPayloads);
+          const fallbackRes = await upsertInChunks(supabase, 'utility_bills', baseBillPayloads, 8);
           error = fallbackRes.error;
         }
         if (error) throw error;
