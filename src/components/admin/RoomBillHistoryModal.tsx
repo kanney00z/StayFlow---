@@ -5,10 +5,11 @@ import {
   Trash2, Eye, TrendingUp, Calendar, User, 
   Building, AlertTriangle, ArrowRight, ShieldCheck,
   Search, Filter, Plus, Printer, BarChart3, ChevronRight, Hash,
-  Sparkles, Check, Image as ImageIcon, CreditCard, DollarSign
+  Sparkles, Check, Image as ImageIcon, CreditCard, DollarSign, Camera
 } from 'lucide-react';
 import { Room, UtilityBill, PropertyProfile } from '../../types';
 import { formatCurrency, formatNumber, formatDateThai } from '../../utils/formatters';
+import { compressImageToBase64 } from '../../utils/slipHelpers';
 import { SlipViewerModal } from './SlipViewerModal';
 import { MeterPhotoLightboxModal } from './MeterPhotoLightboxModal';
 
@@ -19,6 +20,10 @@ interface RoomBillHistoryModalProps {
   onClose: () => void;
   onOpenInvoiceModal: (bill: UtilityBill) => void;
   onUpdateBillStatus?: (billId: string, status: 'paid' | 'unpaid' | 'partial') => void;
+  onUpdateBillMeterImages?: (
+    billId: string,
+    images: { prevElecMeterImage?: string | null; currElecMeterImage?: string | null }
+  ) => void;
   onDeleteBill?: (billId: string) => void;
   onGoToRecordMeter?: (room: Room) => void;
 }
@@ -30,6 +35,7 @@ export const RoomBillHistoryModal: React.FC<RoomBillHistoryModalProps> = ({
   onClose,
   onOpenInvoiceModal,
   onUpdateBillStatus,
+  onUpdateBillMeterImages,
   onDeleteBill,
   onGoToRecordMeter,
 }) => {
@@ -37,7 +43,22 @@ export const RoomBillHistoryModal: React.FC<RoomBillHistoryModalProps> = ({
   const [searchMonth, setSearchMonth] = useState('');
   const [billToDelete, setBillToDelete] = useState<UtilityBill | null>(null);
   const [selectedSlipBill, setSelectedSlipBill] = useState<UtilityBill | null>(null);
-  const [selectedMeterPhotoBill, setSelectedMeterPhotoBill] = useState<UtilityBill | null>(null);
+  const [selectedMeterPhotoBillId, setSelectedMeterPhotoBillId] = useState<string | null>(null);
+
+  const selectedMeterPhotoBill = useMemo(
+    () => (selectedMeterPhotoBillId ? bills.find((b) => b.id === selectedMeterPhotoBillId) || null : null),
+    [bills, selectedMeterPhotoBillId]
+  );
+
+  const handleBillMeterPhotoUpload = async (
+    billId: string,
+    field: 'prevElecMeterImage' | 'currElecMeterImage',
+    file: File
+  ) => {
+    if (!onUpdateBillMeterImages) return;
+    const base64 = await compressImageToBase64(file, 760, 0.7);
+    onUpdateBillMeterImages(billId, { [field]: base64 });
+  };
 
   // Filter bills specifically for this room
   const roomBills = useMemo(() => {
@@ -538,17 +559,27 @@ export const RoomBillHistoryModal: React.FC<RoomBillHistoryModalProps> = ({
                               <div className="text-[10px] text-amber-700 font-mono mt-0.5">
                                 {bill.elecUnits} หน่วย ({formatCurrency(bill.elecAmount)})
                               </div>
-                              {(bill.prevElecMeterImage || bill.currElecMeterImage) && (
+                              {(bill.prevElecMeterImage || bill.currElecMeterImage) ? (
                                 <button
                                   type="button"
-                                  onClick={() => setSelectedMeterPhotoBill(bill)}
+                                  onClick={() => setSelectedMeterPhotoBillId(bill.id)}
                                   className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 text-[10px] font-semibold cursor-pointer transition-colors"
                                   title="คลิกเพื่อดูรูปมิเตอร์ไฟเดิม-ใหม่"
                                 >
                                   <ImageIcon className="w-3 h-3" />
-                                  <span>ดูรูปมิเตอร์</span>
+                                  <span>ดูรูปมิเตอร์ ({bill.prevElecMeterImage && bill.currElecMeterImage ? 'เดิม+ใหม่' : bill.prevElecMeterImage ? 'เดิม' : 'ใหม่'})</span>
                                 </button>
-                              )}
+                              ) : onUpdateBillMeterImages ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedMeterPhotoBillId(bill.id)}
+                                  className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white hover:bg-amber-50 text-amber-700 border border-dashed border-amber-300 text-[10px] font-medium cursor-pointer transition-colors"
+                                  title="แนบ/ถ่ายรูปมิเตอร์ไฟ"
+                                >
+                                  <Camera className="w-3 h-3" />
+                                  <span>+ แนบรูปมิเตอร์</span>
+                                </button>
+                              ) : null}
                             </td>
 
                             {/* Water Meters */}
@@ -771,13 +802,33 @@ export const RoomBillHistoryModal: React.FC<RoomBillHistoryModalProps> = ({
       {selectedMeterPhotoBill && (
         <MeterPhotoLightboxModal
           isOpen={!!selectedMeterPhotoBill}
-          onClose={() => setSelectedMeterPhotoBill(null)}
+          onClose={() => setSelectedMeterPhotoBillId(null)}
           roomNumber={selectedMeterPhotoBill.roomNumber}
           monthYear={selectedMeterPhotoBill.monthYear}
           prevElecMeter={selectedMeterPhotoBill.prevElecMeter}
           currElecMeter={selectedMeterPhotoBill.currElecMeter}
           prevImage={selectedMeterPhotoBill.prevElecMeterImage}
           currImage={selectedMeterPhotoBill.currElecMeterImage}
+          onUploadPrev={
+            onUpdateBillMeterImages
+              ? (file) => handleBillMeterPhotoUpload(selectedMeterPhotoBill.id, 'prevElecMeterImage', file)
+              : undefined
+          }
+          onUploadCurr={
+            onUpdateBillMeterImages
+              ? (file) => handleBillMeterPhotoUpload(selectedMeterPhotoBill.id, 'currElecMeterImage', file)
+              : undefined
+          }
+          onRemovePrev={
+            onUpdateBillMeterImages
+              ? () => onUpdateBillMeterImages(selectedMeterPhotoBill.id, { prevElecMeterImage: null })
+              : undefined
+          }
+          onRemoveCurr={
+            onUpdateBillMeterImages
+              ? () => onUpdateBillMeterImages(selectedMeterPhotoBill.id, { currElecMeterImage: null })
+              : undefined
+          }
         />
       )}
     </>

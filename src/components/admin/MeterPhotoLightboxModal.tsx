@@ -1,6 +1,6 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { X, Zap, Download, Upload, Trash2, ArrowRight, Camera } from 'lucide-react';
+import { X, Zap, Download, Upload, Trash2, ArrowRight, Camera, Loader2 } from 'lucide-react';
 
 interface MeterPhotoLightboxModalProps {
   isOpen: boolean;
@@ -11,8 +11,8 @@ interface MeterPhotoLightboxModalProps {
   currElecMeter: number;
   prevImage?: string;
   currImage?: string;
-  onUploadPrev?: (file: File) => void;
-  onUploadCurr?: (file: File) => void;
+  onUploadPrev?: (file: File) => void | Promise<void>;
+  onUploadCurr?: (file: File) => void | Promise<void>;
   onRemovePrev?: () => void;
   onRemoveCurr?: () => void;
 }
@@ -33,8 +33,20 @@ export const MeterPhotoLightboxModal: React.FC<MeterPhotoLightboxModalProps> = (
 }) => {
   const prevInputRef = useRef<HTMLInputElement>(null);
   const currInputRef = useRef<HTMLInputElement>(null);
+  const [uploadingSide, setUploadingSide] = useState<'prev' | 'curr' | null>(null);
 
   if (!isOpen) return null;
+
+  const handleFileSelect = async (side: 'prev' | 'curr', file: File) => {
+    const fn = side === 'prev' ? onUploadPrev : onUploadCurr;
+    if (!fn) return;
+    setUploadingSide(side);
+    try {
+      await fn(file);
+    } finally {
+      setUploadingSide(null);
+    }
+  };
 
   const unitsUsed = Math.max(0, currElecMeter - prevElecMeter);
 
@@ -121,11 +133,12 @@ export const MeterPhotoLightboxModal: React.FC<MeterPhotoLightboxModalProps> = (
                     {onUploadPrev && (
                       <button
                         type="button"
+                        disabled={uploadingSide === 'prev'}
                         onClick={() => prevInputRef.current?.click()}
-                        className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer"
+                        className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-60 text-amber-300 border border-amber-500/30 text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer"
                       >
-                        <Upload className="w-3.5 h-3.5" />
-                        <span>{prevImage ? 'เปลี่ยนรูป' : 'แนบรูป'}</span>
+                        {uploadingSide === 'prev' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                        <span>{uploadingSide === 'prev' ? 'กำลังบันทึก...' : prevImage ? 'เปลี่ยนรูป' : 'แนบรูป'}</span>
                       </button>
                     )}
                     {prevImage && onRemovePrev && (
@@ -146,10 +159,10 @@ export const MeterPhotoLightboxModal: React.FC<MeterPhotoLightboxModalProps> = (
                     ref={prevInputRef}
                     type="file"
                     accept="image/*"
-                    className="hidden"
+                    className="sr-only"
                     onChange={(e) => {
                       const file = e.target.files?.[0];
-                      if (file) onUploadPrev(file);
+                      if (file) void handleFileSelect('prev', file);
                       e.target.value = '';
                     }}
                   />
@@ -165,14 +178,14 @@ export const MeterPhotoLightboxModal: React.FC<MeterPhotoLightboxModalProps> = (
                   </div>
                 ) : (
                   <div
-                    onClick={() => onUploadPrev && prevInputRef.current?.click()}
+                    onClick={() => onUploadPrev && uploadingSide !== 'prev' && prevInputRef.current?.click()}
                     className={`flex-1 rounded-xl border-2 border-dashed border-slate-700 bg-slate-900/50 flex flex-col items-center justify-center min-h-[240px] text-slate-500 gap-2 ${
                       onUploadPrev ? 'cursor-pointer hover:border-amber-500/60 hover:text-amber-300 transition-colors' : ''
                     }`}
                   >
-                    <Camera className="w-8 h-8 opacity-60" />
+                    {uploadingSide === 'prev' ? <Loader2 className="w-8 h-8 animate-spin text-amber-400" /> : <Camera className="w-8 h-8 opacity-60" />}
                     <span className="text-xs font-medium">
-                      {onUploadPrev ? 'คลิกเพื่อแนบรูปมิเตอร์ไฟเดิม' : 'ยังไม่มีรูปมิเตอร์ไฟเดิม'}
+                      {uploadingSide === 'prev' ? 'กำลังบีบอัดและบันทึกรูป...' : onUploadPrev ? 'คลิกเพื่อถ่าย/แนบรูปมิเตอร์ไฟเดิม' : 'ยังไม่มีรูปมิเตอร์ไฟเดิม'}
                     </span>
                   </div>
                 )}
@@ -206,11 +219,12 @@ export const MeterPhotoLightboxModal: React.FC<MeterPhotoLightboxModalProps> = (
                     {onUploadCurr && (
                       <button
                         type="button"
+                        disabled={uploadingSide === 'curr'}
                         onClick={() => currInputRef.current?.click()}
-                        className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer"
+                        className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-60 text-amber-300 border border-amber-500/30 text-xs font-semibold flex items-center gap-1 transition-colors cursor-pointer"
                       >
-                        <Upload className="w-3.5 h-3.5" />
-                        <span>{currImage ? 'เปลี่ยนรูป' : 'แนบรูป'}</span>
+                        {uploadingSide === 'curr' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                        <span>{uploadingSide === 'curr' ? 'กำลังบันทึก...' : currImage ? 'เปลี่ยนรูป' : 'แนบรูป'}</span>
                       </button>
                     )}
                     {currImage && onRemoveCurr && (
@@ -231,10 +245,10 @@ export const MeterPhotoLightboxModal: React.FC<MeterPhotoLightboxModalProps> = (
                     ref={currInputRef}
                     type="file"
                     accept="image/*"
-                    className="hidden"
+                    className="sr-only"
                     onChange={(e) => {
                       const file = e.target.files?.[0];
-                      if (file) onUploadCurr(file);
+                      if (file) void handleFileSelect('curr', file);
                       e.target.value = '';
                     }}
                   />
@@ -250,14 +264,14 @@ export const MeterPhotoLightboxModal: React.FC<MeterPhotoLightboxModalProps> = (
                   </div>
                 ) : (
                   <div
-                    onClick={() => onUploadCurr && currInputRef.current?.click()}
+                    onClick={() => onUploadCurr && uploadingSide !== 'curr' && currInputRef.current?.click()}
                     className={`flex-1 rounded-xl border-2 border-dashed border-slate-700 bg-slate-900/50 flex flex-col items-center justify-center min-h-[240px] text-slate-500 gap-2 ${
                       onUploadCurr ? 'cursor-pointer hover:border-amber-500/60 hover:text-amber-300 transition-colors' : ''
                     }`}
                   >
-                    <Camera className="w-8 h-8 opacity-60" />
+                    {uploadingSide === 'curr' ? <Loader2 className="w-8 h-8 animate-spin text-amber-400" /> : <Camera className="w-8 h-8 opacity-60" />}
                     <span className="text-xs font-medium">
-                      {onUploadCurr ? 'คลิกเพื่อแนบรูปมิเตอร์ไฟใหม่' : 'ยังไม่มีรูปมิเตอร์ไฟใหม่'}
+                      {uploadingSide === 'curr' ? 'กำลังบีบอัดและบันทึกรูป...' : onUploadCurr ? 'คลิกเพื่อถ่าย/แนบรูปมิเตอร์ไฟใหม่' : 'ยังไม่มีรูปมิเตอร์ไฟใหม่'}
                     </span>
                   </div>
                 )}

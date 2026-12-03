@@ -475,6 +475,8 @@ CREATE TABLE IF NOT EXISTS public.rooms (
     previous_water_meter NUMERIC DEFAULT 0,
     current_elec_meter NUMERIC DEFAULT 0,
     previous_elec_meter NUMERIC DEFAULT 0,
+    prev_elec_meter_image TEXT,
+    curr_elec_meter_image TEXT,
     meter_last_updated TEXT,
     images JSONB DEFAULT '[]'::jsonb,
     amenities JSONB DEFAULT '[]'::jsonb,
@@ -547,6 +549,8 @@ CREATE TABLE IF NOT EXISTS public.utility_bills (
     water_amount NUMERIC DEFAULT 0,
     prev_elec_meter NUMERIC DEFAULT 0,
     curr_elec_meter NUMERIC DEFAULT 0,
+    prev_elec_meter_image TEXT,
+    curr_elec_meter_image TEXT,
     elec_units NUMERIC DEFAULT 0,
     elec_rate NUMERIC DEFAULT 8,
     elec_amount NUMERIC DEFAULT 0,
@@ -588,8 +592,12 @@ ALTER TABLE IF EXISTS public.rooms ADD COLUMN IF NOT EXISTS bed_type TEXT DEFAUL
 ALTER TABLE IF EXISTS public.rooms ADD COLUMN IF NOT EXISTS max_guests INTEGER DEFAULT 2;
 ALTER TABLE IF EXISTS public.rooms ADD COLUMN IF NOT EXISTS description TEXT DEFAULT '';
 ALTER TABLE IF EXISTS public.rooms ADD COLUMN IF NOT EXISTS building TEXT DEFAULT 'A';
+ALTER TABLE IF EXISTS public.rooms ADD COLUMN IF NOT EXISTS prev_elec_meter_image TEXT;
+ALTER TABLE IF EXISTS public.rooms ADD COLUMN IF NOT EXISTS curr_elec_meter_image TEXT;
 ALTER TABLE IF EXISTS public.tenants ADD COLUMN IF NOT EXISTS line_user_id TEXT;
 ALTER TABLE IF EXISTS public.tenants ADD COLUMN IF NOT EXISTS line_id TEXT;
+ALTER TABLE IF EXISTS public.utility_bills ADD COLUMN IF NOT EXISTS prev_elec_meter_image TEXT;
+ALTER TABLE IF EXISTS public.utility_bills ADD COLUMN IF NOT EXISTS curr_elec_meter_image TEXT;
 
 -- ==========================================
 -- ⚡ เปิดใช้งาน Real-Time Replication สำหรับทุกตาราง
@@ -736,15 +744,24 @@ export async function fetchAllFromSupabase(options?: { force?: boolean }): Promi
 
     if (Array.isArray(roomsData)) {
       result.rooms = roomsData.map((r: any) => {
-        // Extract embedded deposit if column deposit_monthly is null or doesn't exist
+        // Extract embedded deposit & meter images from amenities meta tags when extended columns don't exist
         let depositVal: number | null = null;
+        let metaPrevElecImg: string | undefined;
+        let metaCurrElecImg: string | undefined;
         if (r.deposit_monthly !== undefined && r.deposit_monthly !== null) {
           depositVal = Number(r.deposit_monthly);
-        } else if (Array.isArray(r.amenities)) {
-          const metaTag = r.amenities.find((a: any) => typeof a === 'string' && a.startsWith('meta:deposit:'));
-          if (metaTag) {
-            const parsed = Number(metaTag.replace('meta:deposit:', ''));
-            if (!isNaN(parsed)) depositVal = parsed;
+        }
+        if (Array.isArray(r.amenities)) {
+          for (const a of r.amenities) {
+            if (typeof a !== 'string') continue;
+            if (depositVal === null && a.startsWith('meta:deposit:')) {
+              const parsed = Number(a.replace('meta:deposit:', ''));
+              if (!isNaN(parsed)) depositVal = parsed;
+            } else if (a.startsWith('meta:prev_elec_img:')) {
+              metaPrevElecImg = a.slice('meta:prev_elec_img:'.length) || undefined;
+            } else if (a.startsWith('meta:curr_elec_img:')) {
+              metaCurrElecImg = a.slice('meta:curr_elec_img:'.length) || undefined;
+            }
           }
         }
 
@@ -771,8 +788,8 @@ export async function fetchAllFromSupabase(options?: { force?: boolean }): Promi
           previousWaterMeter: Number(r.previous_water_meter ?? 0),
           currentElecMeter: Number(r.current_elec_meter ?? 0),
           previousElecMeter: Number(r.previous_elec_meter ?? 0),
-          prevElecMeterImage: r.prev_elec_meter_image || undefined,
-          currElecMeterImage: r.curr_elec_meter_image || undefined,
+          prevElecMeterImage: r.prev_elec_meter_image || metaPrevElecImg || undefined,
+          currElecMeterImage: r.curr_elec_meter_image || metaCurrElecImg || undefined,
           meterLastUpdated: r.meter_last_updated,
           images: r.images || [],
           amenities: cleanAmenities,
@@ -831,48 +848,61 @@ export async function fetchAllFromSupabase(options?: { force?: boolean }): Promi
     }
 
     if (Array.isArray(billsData)) {
-      result.bills = billsData.map((b: any) => ({
-        id: b.id,
-        billNumber: b.bill_number,
-        roomId: b.room_id,
-        roomNumber: b.room_number,
-        tenantName: b.tenant_name,
-        tenantPhone: b.tenant_phone,
-        monthYear: b.month_year,
-        billingDate: b.billing_date,
-        dueDate: b.due_date,
-        roomRentAmount: Number(b.room_rent_amount),
-        prevWaterMeter: Number(b.prev_water_meter),
-        currWaterMeter: Number(b.curr_water_meter),
-        waterUnits: Number(b.water_units),
-        waterRate: Number(b.water_rate),
-        waterAmount: Number(b.water_amount),
-        prevElecMeter: Number(b.prev_elec_meter),
-        currElecMeter: Number(b.curr_elec_meter),
-        prevElecMeterImage: b.prev_elec_meter_image || undefined,
-        currElecMeterImage: b.curr_elec_meter_image || undefined,
-        elecUnits: Number(b.elec_units),
-        elecRate: Number(b.elec_rate),
-        elecAmount: Number(b.elec_amount),
-        commonFee: Number(b.common_fee),
-        internetFee: Number(b.internet_fee),
-        parkingFee: Number(b.parking_fee),
-        trashFee: Number(b.trash_fee),
-        otherFees: Number(b.other_fees),
-        otherFeesNote: b.other_fees_note,
-        subtotal: Number(b.subtotal),
-        discount: Number(b.discount),
-        grandTotal: Number(b.grand_total),
-        paymentStatus: b.payment_status,
-        paidAmount: Number(b.paid_amount || 0),
-        remainingBalance: Number(b.remaining_balance || 0),
-        paidDate: b.paid_date,
-        paidMethod: b.paid_method,
-        slipImage: b.slip_image,
-        paymentRecords: b.payment_records,
-        attachedContract: b.attached_contract,
-        note: b.note,
-      }));
+      result.bills = billsData.map((b: any) => {
+        // Extract meter images embedded in attached_contract JSONB when meter image columns don't exist
+        let cleanContract = b.attached_contract;
+        let fallbackPrevImg: string | undefined;
+        let fallbackCurrImg: string | undefined;
+        if (cleanContract && typeof cleanContract === 'object' && '__meterImages' in cleanContract) {
+          const { __meterImages, __onlyMeterImages, ...rest } = cleanContract;
+          fallbackPrevImg = __meterImages?.prev || undefined;
+          fallbackCurrImg = __meterImages?.curr || undefined;
+          cleanContract = __onlyMeterImages ? undefined : rest;
+        }
+
+        return {
+          id: b.id,
+          billNumber: b.bill_number,
+          roomId: b.room_id,
+          roomNumber: b.room_number,
+          tenantName: b.tenant_name,
+          tenantPhone: b.tenant_phone,
+          monthYear: b.month_year,
+          billingDate: b.billing_date,
+          dueDate: b.due_date,
+          roomRentAmount: Number(b.room_rent_amount),
+          prevWaterMeter: Number(b.prev_water_meter),
+          currWaterMeter: Number(b.curr_water_meter),
+          waterUnits: Number(b.water_units),
+          waterRate: Number(b.water_rate),
+          waterAmount: Number(b.water_amount),
+          prevElecMeter: Number(b.prev_elec_meter),
+          currElecMeter: Number(b.curr_elec_meter),
+          prevElecMeterImage: b.prev_elec_meter_image || fallbackPrevImg || undefined,
+          currElecMeterImage: b.curr_elec_meter_image || fallbackCurrImg || undefined,
+          elecUnits: Number(b.elec_units),
+          elecRate: Number(b.elec_rate),
+          elecAmount: Number(b.elec_amount),
+          commonFee: Number(b.common_fee),
+          internetFee: Number(b.internet_fee),
+          parkingFee: Number(b.parking_fee),
+          trashFee: Number(b.trash_fee),
+          otherFees: Number(b.other_fees),
+          otherFeesNote: b.other_fees_note,
+          subtotal: Number(b.subtotal),
+          discount: Number(b.discount),
+          grandTotal: Number(b.grand_total),
+          paymentStatus: b.payment_status,
+          paidAmount: Number(b.paid_amount || 0),
+          remainingBalance: Number(b.remaining_balance || 0),
+          paidDate: b.paid_date,
+          paidMethod: b.paid_method,
+          slipImage: b.slip_image,
+          paymentRecords: b.payment_records,
+          attachedContract: cleanContract,
+          note: b.note,
+        };
+      });
     }
 
     return result;
@@ -1137,8 +1167,10 @@ export async function saveRoomsToCloud(rooms: Room[]) {
       }));
 
       const buildFallback = (list: Room[]) => list.map(r => {
-        const cleanAmenities = (r.amenities || []).filter(a => typeof a === 'string' && !a.startsWith('meta:deposit:'));
+        const cleanAmenities = (r.amenities || []).filter(a => typeof a === 'string' && !a.startsWith('meta:'));
         cleanAmenities.push(`meta:deposit:${r.depositMonthly}`);
+        if (r.prevElecMeterImage) cleanAmenities.push(`meta:prev_elec_img:${r.prevElecMeterImage}`);
+        if (r.currElecMeterImage) cleanAmenities.push(`meta:curr_elec_img:${r.currElecMeterImage}`);
         return {
           id: r.id,
           number: r.number,
@@ -1292,51 +1324,63 @@ export async function saveBillsToCloud(bills: UtilityBill[]) {
   if (!supabase || bills.length === 0) return;
   return queueEntityUpsert('bills', bills, async (batch) => {
     try {
-      const buildBase = (list: UtilityBill[]) => list.map(b => ({
-        id: b.id,
-        bill_number: b.billNumber,
-        room_id: b.roomId,
-        room_number: b.roomNumber,
-        tenant_name: b.tenantName,
-        tenant_phone: b.tenantPhone,
-        month_year: b.monthYear,
-        billing_date: b.billingDate,
-        due_date: b.dueDate,
-        room_rent_amount: b.roomRentAmount,
-        prev_water_meter: b.prevWaterMeter,
-        curr_water_meter: b.currWaterMeter,
-        water_units: b.waterUnits,
-        water_rate: b.waterRate,
-        water_amount: b.waterAmount,
-        prev_elec_meter: b.prevElecMeter,
-        curr_elec_meter: b.currElecMeter,
-        elec_units: b.elecUnits,
-        elec_rate: b.elecRate,
-        elec_amount: b.elecAmount,
-        common_fee: b.commonFee,
-        internet_fee: b.internetFee,
-        parking_fee: b.parkingFee,
-        trash_fee: b.trashFee,
-        other_fees: b.otherFees,
-        other_fees_note: b.otherFeesNote,
-        subtotal: b.subtotal,
-        discount: b.discount,
-        grand_total: b.grandTotal,
-        payment_status: b.paymentStatus,
-        paid_amount: b.paidAmount,
-        remaining_balance: b.remainingBalance,
-        paid_date: b.paidDate,
-        paid_method: b.paidMethod,
-        slip_image: b.slipImage,
-        attached_contract: b.attachedContract,
-      }));
+      const buildBase = (list: UtilityBill[], includeFallbackMeterMeta: boolean) => list.map(b => {
+        let attachedContractPayload: any = b.attachedContract ?? null;
+        if (includeFallbackMeterMeta && (b.prevElecMeterImage || b.currElecMeterImage)) {
+          const meterMeta = {
+            prev: b.prevElecMeterImage || null,
+            curr: b.currElecMeterImage || null,
+          };
+          attachedContractPayload = b.attachedContract
+            ? { ...b.attachedContract, __meterImages: meterMeta }
+            : { __onlyMeterImages: true, __meterImages: meterMeta };
+        }
+        return {
+          id: b.id,
+          bill_number: b.billNumber,
+          room_id: b.roomId,
+          room_number: b.roomNumber,
+          tenant_name: b.tenantName,
+          tenant_phone: b.tenantPhone,
+          month_year: b.monthYear,
+          billing_date: b.billingDate,
+          due_date: b.dueDate,
+          room_rent_amount: b.roomRentAmount,
+          prev_water_meter: b.prevWaterMeter,
+          curr_water_meter: b.currWaterMeter,
+          water_units: b.waterUnits,
+          water_rate: b.waterRate,
+          water_amount: b.waterAmount,
+          prev_elec_meter: b.prevElecMeter,
+          curr_elec_meter: b.currElecMeter,
+          elec_units: b.elecUnits,
+          elec_rate: b.elecRate,
+          elec_amount: b.elecAmount,
+          common_fee: b.commonFee,
+          internet_fee: b.internetFee,
+          parking_fee: b.parkingFee,
+          trash_fee: b.trashFee,
+          other_fees: b.otherFees,
+          other_fees_note: b.otherFeesNote,
+          subtotal: b.subtotal,
+          discount: b.discount,
+          grand_total: b.grandTotal,
+          payment_status: b.paymentStatus,
+          paid_amount: b.paidAmount,
+          remaining_balance: b.remainingBalance,
+          paid_date: b.paidDate,
+          paid_method: b.paidMethod,
+          slip_image: b.slipImage,
+          attached_contract: attachedContractPayload,
+        };
+      });
 
       if (billsSupportsMeterCols === false) {
-        await upsertInChunks(supabase, 'utility_bills', buildBase(batch), 8);
+        await upsertInChunks(supabase, 'utility_bills', buildBase(batch, true), 8);
         return;
       }
 
-      const fullPayloads = buildBase(batch).map((base, i) => ({
+      const fullPayloads = buildBase(batch, false).map((base, i) => ({
         ...base,
         prev_elec_meter_image: batch[i].prevElecMeterImage || null,
         curr_elec_meter_image: batch[i].currElecMeterImage || null,
@@ -1345,7 +1389,7 @@ export async function saveBillsToCloud(bills: UtilityBill[]) {
       const { error } = await upsertInChunks(supabase, 'utility_bills', fullPayloads, 8);
       if (error) {
         billsSupportsMeterCols = false;
-        await upsertInChunks(supabase, 'utility_bills', buildBase(batch), 8);
+        await upsertInChunks(supabase, 'utility_bills', buildBase(batch, true), 8);
       } else {
         billsSupportsMeterCols = true;
       }
@@ -1447,8 +1491,10 @@ export async function syncAllToSupabase(data: {
         if (error) {
           console.warn('Rooms upsert in export returned error, attempting fallback:', error.message);
           const fallbackPayloads = data.rooms.map(r => {
-            const cleanAmenities = (r.amenities || []).filter(a => typeof a === 'string' && !a.startsWith('meta:deposit:'));
+            const cleanAmenities = (r.amenities || []).filter(a => typeof a === 'string' && !a.startsWith('meta:'));
             cleanAmenities.push(`meta:deposit:${r.depositMonthly}`);
+            if (r.prevElecMeterImage) cleanAmenities.push(`meta:prev_elec_img:${r.prevElecMeterImage}`);
+            if (r.currElecMeterImage) cleanAmenities.push(`meta:curr_elec_img:${r.currElecMeterImage}`);
             return {
               id: r.id,
               number: r.number,
@@ -1587,7 +1633,21 @@ export async function syncAllToSupabase(data: {
         }));
         let { error } = await upsertInChunks(supabase, 'utility_bills', fullBillPayloads, 8);
         if (error) {
-          const fallbackRes = await upsertInChunks(supabase, 'utility_bills', baseBillPayloads, 8);
+          const fallbackBillPayloads = baseBillPayloads.map((base, i) => {
+            const b = data.bills[i];
+            if (!b.prevElecMeterImage && !b.currElecMeterImage) return base;
+            const meterMeta = {
+              prev: b.prevElecMeterImage || null,
+              curr: b.currElecMeterImage || null,
+            };
+            return {
+              ...base,
+              attached_contract: b.attachedContract
+                ? { ...b.attachedContract, __meterImages: meterMeta }
+                : { __onlyMeterImages: true, __meterImages: meterMeta },
+            };
+          });
+          const fallbackRes = await upsertInChunks(supabase, 'utility_bills', fallbackBillPayloads, 8);
           error = fallbackRes.error;
         }
         if (error) throw error;

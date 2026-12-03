@@ -27,46 +27,83 @@ export const fileToBase64 = (file: File): Promise<string> => {
 
 export const compressImageToBase64 = async (
   file: File,
-  maxDimension: number = 960,
-  quality: number = 0.72
+  maxDimension: number = 760,
+  quality: number = 0.7
 ): Promise<string> => {
-  const rawDataUrl = await fileToBase64(file);
-  if (!file.type.startsWith('image/') || file.type === 'image/svg+xml') {
-    return rawDataUrl;
+  if (file.type === 'image/svg+xml' || file.type === 'application/pdf') {
+    return fileToBase64(file);
+  }
+  if (file.type && !file.type.startsWith('image/')) {
+    return fileToBase64(file);
   }
 
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.onload = () => {
-      try {
-        let { width, height } = img;
-        if (width > maxDimension || height > maxDimension) {
-          if (width >= height) {
-            height = Math.round((height * maxDimension) / width);
-            width = maxDimension;
-          } else {
-            width = Math.round((width * maxDimension) / height);
-            height = maxDimension;
+  const compressFromSrc = (src: string, fallbackDataUrl?: string): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          let width = img.naturalWidth || img.width;
+          let height = img.naturalHeight || img.height;
+          if (!width || !height) {
+            if (fallbackDataUrl) resolve(fallbackDataUrl);
+            else reject(new Error('Invalid image dimensions'));
+            return;
           }
+          if (width > maxDimension || height > maxDimension) {
+            if (width >= height) {
+              height = Math.round((height * maxDimension) / width);
+              width = maxDimension;
+            } else {
+              width = Math.round((width * maxDimension) / height);
+              height = maxDimension;
+            }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, width);
+          canvas.height = Math.max(1, height);
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            if (fallbackDataUrl) resolve(fallbackDataUrl);
+            else reject(new Error('Canvas context unavailable'));
+            return;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          let compressed = canvas.toDataURL('image/jpeg', quality);
+          // Second pass if still large (>160KB base64) so localStorage/Supabase stay fast
+          if (compressed.length > 160000) {
+            compressed = canvas.toDataURL('image/jpeg', Math.max(0.5, quality - 0.16));
+          }
+          if (fallbackDataUrl && compressed.length >= fallbackDataUrl.length && fallbackDataUrl.length < 180000) {
+            resolve(fallbackDataUrl);
+          } else {
+            resolve(compressed);
+          }
+        } catch (err) {
+          if (fallbackDataUrl) resolve(fallbackDataUrl);
+          else reject(err);
         }
-        const canvas = document.createElement('canvas');
-        canvas.width = Math.max(1, width);
-        canvas.height = Math.max(1, height);
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(rawDataUrl);
-          return;
-        }
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const compressed = canvas.toDataURL('image/jpeg', quality);
-        resolve(compressed.length < rawDataUrl.length ? compressed : rawDataUrl);
-      } catch {
-        resolve(rawDataUrl);
-      }
-    };
-    img.onerror = () => resolve(rawDataUrl);
-    img.src = rawDataUrl;
-  });
+      };
+      img.onerror = () => {
+        if (fallbackDataUrl) resolve(fallbackDataUrl);
+        else reject(new Error('Failed to decode image'));
+      };
+      img.src = src;
+    });
+
+  // Prefer ObjectURL to avoid holding multi-MB raw data URLs in memory for 12MP+ mobile photos
+  if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      return await compressFromSrc(objectUrl);
+    } catch {
+      // Fallback to FileReader below
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  const rawDataUrl = await fileToBase64(file);
+  return compressFromSrc(rawDataUrl, rawDataUrl);
 };
 
 // Generate an SVG data URI simulating an official mobile banking transfer slip

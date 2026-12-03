@@ -159,15 +159,19 @@ export default function App() {
   selectedBillIdRef.current = selectedBillForInvoice?.id || null;
 
   // Apply remote state cleanly without triggering local save loops
-  const applyRemoteState = (incoming: {
-    property?: PropertyProfile;
-    utilityConfig?: UtilityRateConfig;
-    rooms?: Room[];
-    tenants?: Tenant[];
-    bookings?: Booking[];
-    bills?: UtilityBill[];
-  }) => {
+  const applyRemoteState = (
+    incoming: {
+      property?: PropertyProfile;
+      utilityConfig?: UtilityRateConfig;
+      rooms?: Room[];
+      tenants?: Tenant[];
+      bookings?: Booking[];
+      bills?: UtilityBill[];
+    },
+    options?: { preserveMissingMedia?: boolean }
+  ) => {
     const curr = latestStateRef.current;
+    const preserveMissingMedia = Boolean(options?.preserveMissingMedia);
 
     if (incoming.property && incoming.property.name) {
       const mergedProp: PropertyProfile = {
@@ -189,9 +193,20 @@ export default function App() {
     }
 
     if (Array.isArray(incoming.rooms) && incoming.rooms.length > 0) {
-      latestStateRef.current.rooms = incoming.rooms;
-      setRooms(incoming.rooms);
-      safeStorage.setItem('stayflow_rooms', incoming.rooms);
+      const nextRooms = preserveMissingMedia
+        ? incoming.rooms.map((r) => {
+            const localRoom = curr.rooms.find((lr) => lr.id === r.id);
+            if (!localRoom) return r;
+            return {
+              ...r,
+              prevElecMeterImage: r.prevElecMeterImage ?? localRoom.prevElecMeterImage,
+              currElecMeterImage: r.currElecMeterImage ?? localRoom.currElecMeterImage,
+            };
+          })
+        : incoming.rooms;
+      latestStateRef.current.rooms = nextRooms;
+      setRooms(nextRooms);
+      safeStorage.setItem('stayflow_rooms', nextRooms);
     }
 
     if (Array.isArray(incoming.tenants)) {
@@ -207,11 +222,23 @@ export default function App() {
     }
 
     if (Array.isArray(incoming.bills)) {
-      latestStateRef.current.bills = incoming.bills;
-      setBills(incoming.bills);
-      safeStorage.setItem('stayflow_bills', incoming.bills);
+      const nextBills = preserveMissingMedia
+        ? incoming.bills.map((b) => {
+            const localBill = curr.bills.find((lb) => lb.id === b.id);
+            if (!localBill) return b;
+            return {
+              ...b,
+              prevElecMeterImage: b.prevElecMeterImage ?? localBill.prevElecMeterImage,
+              currElecMeterImage: b.currElecMeterImage ?? localBill.currElecMeterImage,
+              slipImage: b.slipImage ?? localBill.slipImage,
+            };
+          })
+        : incoming.bills;
+      latestStateRef.current.bills = nextBills;
+      setBills(nextBills);
+      safeStorage.setItem('stayflow_bills', nextBills);
       if (selectedBillIdRef.current) {
-        const updatedOpenBill = incoming.bills.find(b => b.id === selectedBillIdRef.current);
+        const updatedOpenBill = nextBills.find(b => b.id === selectedBillIdRef.current);
         if (updatedOpenBill) {
           setSelectedBillForInvoice(updatedOpenBill);
         }
@@ -284,7 +311,33 @@ export default function App() {
               wifiPass: fetchedCloudData.property.wifiPass || serverRes.property.wifiPass || '',
             };
           }
-          applyRemoteState(fetchedCloudData);
+          // Preserve meter & slip images from serverRes if cloud rows lacked them
+          if (Array.isArray(serverRes?.rooms) && Array.isArray(fetchedCloudData.rooms)) {
+            fetchedCloudData.rooms = fetchedCloudData.rooms.map((cr: Room) => {
+              const sr = serverRes.rooms.find((r: Room) => r.id === cr.id);
+              return sr
+                ? {
+                    ...cr,
+                    prevElecMeterImage: cr.prevElecMeterImage ?? sr.prevElecMeterImage,
+                    currElecMeterImage: cr.currElecMeterImage ?? sr.currElecMeterImage,
+                  }
+                : cr;
+            });
+          }
+          if (Array.isArray(serverRes?.bills) && Array.isArray(fetchedCloudData.bills)) {
+            fetchedCloudData.bills = fetchedCloudData.bills.map((cb: UtilityBill) => {
+              const sb = serverRes.bills.find((b: UtilityBill) => b.id === cb.id);
+              return sb
+                ? {
+                    ...cb,
+                    prevElecMeterImage: cb.prevElecMeterImage ?? sb.prevElecMeterImage,
+                    currElecMeterImage: cb.currElecMeterImage ?? sb.currElecMeterImage,
+                    slipImage: cb.slipImage ?? sb.slipImage,
+                  }
+                : cb;
+            });
+          }
+          applyRemoteState(fetchedCloudData, { preserveMissingMedia: true });
           lastLocalSaveTimestamp.current = Date.now();
 
           // Keep Server in sync with authoritative Supabase data if Server was empty (mirrorOnly prevents echo SSE broadcast)
@@ -386,7 +439,7 @@ export default function App() {
         lastCloudFocusSyncAt = now;
         fetchAllFromSupabase().then((cloudData) => {
           if (cloudData && isMounted && Date.now() - lastLocalSaveTimestamp.current > 3000) {
-            applyRemoteState(cloudData);
+            applyRemoteState(cloudData, { preserveMissingMedia: true });
           }
         }).catch(() => {});
       }
@@ -419,7 +472,7 @@ export default function App() {
         if (Date.now() - lastLocalSaveTimestamp.current < 3000) return;
         fetchAllFromSupabase({ force: true }).then((cloudData) => {
           if (cloudData) {
-            applyRemoteState(cloudData);
+            applyRemoteState(cloudData, { preserveMissingMedia: true });
           }
         }).catch(() => {});
       }, 800);
@@ -438,7 +491,7 @@ export default function App() {
         if (payload.action === 'REFRESH_FROM_CLOUD') {
           fetchAllFromSupabase({ force: true }).then((cloudData) => {
             if (cloudData) {
-              applyRemoteState(cloudData);
+              applyRemoteState(cloudData, { preserveMissingMedia: true });
             }
           }).catch(() => {});
           return;
@@ -669,7 +722,7 @@ export default function App() {
       if (isSupabaseConfigured()) {
         const cloudData = await fetchAllFromSupabase({ force: true });
         if (cloudData) {
-          applyRemoteState(cloudData);
+          applyRemoteState(cloudData, { preserveMissingMedia: true });
           persistToServer(latestStateRef.current, { mirrorOnly: true });
           return;
         }
@@ -1416,6 +1469,7 @@ export default function App() {
                   property={property}
                   onOpenInvoiceModal={handleOpenInvoiceModal}
                   onUpdateBillStatus={handleUpdateBillStatus}
+                  onUpdateBillMeterImages={handleUpdateBillMeterImages}
                   onDeleteBill={handleDeleteBill}
                 />
               )}
@@ -1432,6 +1486,7 @@ export default function App() {
                   onDeleteBill={handleDeleteBill}
                   onOpenInvoiceModal={handleOpenInvoiceModal}
                   onUpdateBillStatus={handleUpdateBillStatus}
+                  onUpdateBillMeterImages={handleUpdateBillMeterImages}
                   existingBills={bills}
                   property={property}
                 />

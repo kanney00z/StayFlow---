@@ -796,7 +796,7 @@ ${bill.paidAmount && bill.paidAmount > 0 ? `💵 ชำระแล้ว: ${for
                                   id={`invoice-prev-elec-${bill.id}`}
                                   type="file"
                                   accept="image/*"
-                                  className="hidden"
+                                  className="sr-only"
                                   onChange={(e) => {
                                     const file = e.target.files?.[0];
                                     if (file) handleMeterPhotoUpload('prevElecMeterImage', file);
@@ -854,7 +854,7 @@ ${bill.paidAmount && bill.paidAmount > 0 ? `💵 ชำระแล้ว: ${for
                                   id={`invoice-curr-elec-${bill.id}`}
                                   type="file"
                                   accept="image/*"
-                                  className="hidden"
+                                  className="sr-only"
                                   onChange={(e) => {
                                     const file = e.target.files?.[0];
                                     if (file) handleMeterPhotoUpload('currElecMeterImage', file);

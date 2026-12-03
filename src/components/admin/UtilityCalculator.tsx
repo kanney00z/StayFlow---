@@ -37,6 +37,10 @@ interface UtilityCalculatorProps {
   onDeleteBill?: (billId: string) => void;
   onOpenInvoiceModal: (bill: UtilityBill) => void;
   onUpdateBillStatus?: (billId: string, status: 'paid' | 'unpaid') => void;
+  onUpdateBillMeterImages?: (
+    billId: string,
+    images: { prevElecMeterImage?: string | null; currElecMeterImage?: string | null }
+  ) => void;
   existingBills: UtilityBill[];
   property: PropertyProfile;
 }
@@ -52,6 +56,7 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
   onDeleteBill,
   onOpenInvoiceModal,
   onUpdateBillStatus,
+  onUpdateBillMeterImages,
   existingBills,
   property,
 }) => {
@@ -65,7 +70,13 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
   const [selectedRoomForHistory, setSelectedRoomForHistory] = useState<Room | null>(null);
   const [lineNotifyBill, setLineNotifyBill] = useState<UtilityBill | null>(null);
   const [photoLightboxRoomId, setPhotoLightboxRoomId] = useState<string | null>(null);
-  const [photoLightboxBill, setPhotoLightboxBill] = useState<UtilityBill | null>(null);
+  const [photoLightboxBillId, setPhotoLightboxBillId] = useState<string | null>(null);
+  const [uploadingElecPhotoKey, setUploadingElecPhotoKey] = useState<string | null>(null);
+
+  const photoLightboxBill = useMemo(
+    () => (photoLightboxBillId ? existingBills.find((b) => b.id === photoLightboxBillId) || null : null),
+    [existingBills, photoLightboxBillId]
+  );
 
   // All bills history tab state
   const [historyRoomFilter, setHistoryRoomFilter] = useState<string>('all');
@@ -119,8 +130,8 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
         currWater: existingBill ? existingBill.currWaterMeter : r.currentWaterMeter,
         prevElec: existingBill ? existingBill.prevElecMeter : r.previousElecMeter,
         currElec: existingBill ? existingBill.currElecMeter : r.currentElecMeter,
-        prevElecImage: existingBill ? existingBill.prevElecMeterImage : r.prevElecMeterImage,
-        currElecImage: existingBill ? existingBill.currElecMeterImage : r.currElecMeterImage,
+        prevElecImage: existingBill ? (existingBill.prevElecMeterImage ?? r.prevElecMeterImage) : r.prevElecMeterImage,
+        currElecImage: existingBill ? (existingBill.currElecMeterImage ?? r.currElecMeterImage) : r.currElecMeterImage,
         otherFee: 0,
         otherNote: '',
         discount: 0,
@@ -128,6 +139,9 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
     });
     return initial;
   });
+
+  const meterDraftsRef = useRef(meterDrafts);
+  meterDraftsRef.current = meterDrafts;
 
   // Keep meterDrafts synchronized when rooms, existingBills, or selectedMonth update
   useEffect(() => {
@@ -142,16 +156,32 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
       const next = { ...prev };
 
       rooms.forEach((r) => {
+        const existingBill = findLatestBillForRoomMonth(existingBills, r, selectedMonth);
+        const targetPrevElecImage = existingBill
+          ? (existingBill.prevElecMeterImage ?? r.prevElecMeterImage)
+          : r.prevElecMeterImage;
+        const targetCurrElecImage = existingBill
+          ? (existingBill.currElecMeterImage ?? r.currElecMeterImage)
+          : r.currElecMeterImage;
+
         if (!monthChanged && dirtyRoomsRef.current[r.id] && next[r.id]) {
+          if (
+            (targetPrevElecImage && next[r.id].prevElecImage !== targetPrevElecImage) ||
+            (targetCurrElecImage && next[r.id].currElecImage !== targetCurrElecImage)
+          ) {
+            next[r.id] = {
+              ...next[r.id],
+              prevElecImage: targetPrevElecImage ?? next[r.id].prevElecImage,
+              currElecImage: targetCurrElecImage ?? next[r.id].currElecImage,
+            };
+            changed = true;
+          }
           return;
         }
-        const existingBill = findLatestBillForRoomMonth(existingBills, r, selectedMonth);
         const targetPrevWater = existingBill ? existingBill.prevWaterMeter : r.previousWaterMeter;
         const targetCurrWater = existingBill ? existingBill.currWaterMeter : r.currentWaterMeter;
         const targetPrevElec = existingBill ? existingBill.prevElecMeter : r.previousElecMeter;
         const targetCurrElec = existingBill ? existingBill.currElecMeter : r.currentElecMeter;
-        const targetPrevElecImage = existingBill ? existingBill.prevElecMeterImage : r.prevElecMeterImage;
-        const targetCurrElecImage = existingBill ? existingBill.currElecMeterImage : r.currElecMeterImage;
 
         const cur = next[r.id];
         if (
@@ -279,8 +309,11 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
     field: 'prevElecImage' | 'currElecImage',
     file: File
   ) => {
+    const uploadKey = `${roomId}:${field}`;
+    setUploadingElecPhotoKey(uploadKey);
     try {
-      const base64 = await compressImageToBase64(file, 960, 0.72);
+      const base64 = await compressImageToBase64(file, 760, 0.7);
+      const latestDraft = meterDraftsRef.current[roomId];
       setMeterDrafts((prev) => ({
         ...prev,
         [roomId]: {
@@ -295,21 +328,37 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
           field === 'prevElecImage'
             ? { prevElecMeterImage: base64 }
             : { currElecMeterImage: base64 };
-        onUpdateRoomMeters(
-          roomId,
-          room.currentWaterMeter,
-          room.currentElecMeter,
-          room.previousWaterMeter,
-          room.previousElecMeter,
-          imagePatch
+        const existingBill = findLatestBillForRoomMonth(existingBills, room, selectedMonth);
+
+        const hasDraftNumEdits = Boolean(
+          latestDraft &&
+            (latestDraft.currWater !== room.currentWaterMeter ||
+              latestDraft.currElec !== room.currentElecMeter ||
+              latestDraft.prevWater !== room.previousWaterMeter ||
+              latestDraft.prevElec !== room.previousElecMeter)
         );
 
-        const existingBill = findLatestBillForRoomMonth(existingBills, room, selectedMonth);
-        if (existingBill) {
-          onGenerateBill({
-            ...existingBill,
-            ...imagePatch,
-          });
+        if (existingBill && onUpdateBillMeterImages && !hasDraftNumEdits) {
+          onUpdateBillMeterImages(existingBill.id, imagePatch);
+        } else {
+          onUpdateRoomMeters(
+            roomId,
+            latestDraft ? latestDraft.currWater : room.currentWaterMeter,
+            latestDraft ? latestDraft.currElec : room.currentElecMeter,
+            latestDraft ? latestDraft.prevWater : room.previousWaterMeter,
+            latestDraft ? latestDraft.prevElec : room.previousElecMeter,
+            imagePatch
+          );
+          if (existingBill) {
+            if (onUpdateBillMeterImages) {
+              onUpdateBillMeterImages(existingBill.id, imagePatch);
+            } else {
+              onGenerateBill({
+                ...existingBill,
+                ...imagePatch,
+              });
+            }
+          }
         }
         setSavedSuccessMsg(
           `แนบรูป${field === 'prevElecImage' ? 'มิเตอร์ไฟเดิม' : 'มิเตอร์ไฟใหม่'} ห้อง ${room.number} เรียบร้อยแล้ว`
@@ -319,6 +368,8 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
     } catch {
       setSavedSuccessMsg('ไม่สามารถอ่านไฟล์รูปภาพได้ กรุณาลองใหม่อีกครั้ง');
       setTimeout(() => setSavedSuccessMsg(null), 3000);
+    } finally {
+      setUploadingElecPhotoKey((curr) => (curr === uploadKey ? null : curr));
     }
   };
 
@@ -327,6 +378,7 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
     roomId: string,
     field: 'prevElecImage' | 'currElecImage'
   ) => {
+    const latestDraft = meterDraftsRef.current[roomId];
     setMeterDrafts((prev) => ({
       ...prev,
       [roomId]: {
@@ -341,23 +393,27 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
         field === 'prevElecImage'
           ? { prevElecMeterImage: null }
           : { currElecMeterImage: null };
-      onUpdateRoomMeters(
-        roomId,
-        room.currentWaterMeter,
-        room.currentElecMeter,
-        room.previousWaterMeter,
-        room.previousElecMeter,
-        roomImagePatch
-      );
-
       const existingBill = findLatestBillForRoomMonth(existingBills, room, selectedMonth);
-      if (existingBill) {
-        onGenerateBill({
-          ...existingBill,
-          ...(field === 'prevElecImage'
-            ? { prevElecMeterImage: undefined }
-            : { currElecMeterImage: undefined }),
-        });
+
+      if (existingBill && onUpdateBillMeterImages) {
+        onUpdateBillMeterImages(existingBill.id, roomImagePatch);
+      } else {
+        onUpdateRoomMeters(
+          roomId,
+          latestDraft ? latestDraft.currWater : room.currentWaterMeter,
+          latestDraft ? latestDraft.currElec : room.currentElecMeter,
+          latestDraft ? latestDraft.prevWater : room.previousWaterMeter,
+          latestDraft ? latestDraft.prevElec : room.previousElecMeter,
+          roomImagePatch
+        );
+        if (existingBill) {
+          onGenerateBill({
+            ...existingBill,
+            ...(field === 'prevElecImage'
+              ? { prevElecMeterImage: undefined }
+              : { currElecMeterImage: undefined }),
+          });
+        }
       }
     }
   };
@@ -458,8 +514,8 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
       waterAmount,
       prevElecMeter: draft.prevElec,
       currElecMeter: draft.currElec,
-      prevElecMeterImage: draft.prevElecImage,
-      currElecMeterImage: draft.currElecImage,
+      prevElecMeterImage: draft.prevElecImage ?? room.prevElecMeterImage,
+      currElecMeterImage: draft.currElecImage ?? room.currElecMeterImage,
       elecUnits,
       elecRate: utilityConfig.elecRatePerUnit,
       elecAmount,
@@ -480,8 +536,8 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
     // Synchronize current meter readings & photos into room state
     dirtyRoomsRef.current[room.id] = false;
     onUpdateRoomMeters(room.id, draft.currWater, draft.currElec, draft.prevWater, draft.prevElec, {
-      prevElecMeterImage: draft.prevElecImage ?? null,
-      currElecMeterImage: draft.currElecImage ?? null,
+      prevElecMeterImage: (draft.prevElecImage ?? room.prevElecMeterImage) ?? null,
+      currElecMeterImage: (draft.currElecImage ?? room.currElecMeterImage) ?? null,
     });
 
     // Save as new bill in history
@@ -940,10 +996,10 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
                               id={`upload-prev-elec-${room.id}`}
                               type="file"
                               accept="image/*"
-                              className="hidden"
+                              className="sr-only"
                               onChange={(e) => {
                                 const file = e.target.files?.[0];
-                                if (file) handleUploadElecMeterImage(room.id, 'prevElecImage', file);
+                                if (file) void handleUploadElecMeterImage(room.id, 'prevElecImage', file);
                                 e.target.value = '';
                               }}
                             />
@@ -977,7 +1033,7 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
                                 title="แนบรูปมิเตอร์ไฟเดิม"
                               >
                                 <Camera className="w-3 h-3" />
-                                <span>แนบรูปเดิม</span>
+                                <span>{uploadingElecPhotoKey === `${room.id}:prevElecImage` ? 'กำลังอัปโหลด...' : 'แนบรูปเดิม'}</span>
                               </label>
                             )}
                           </div>
@@ -1006,10 +1062,10 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
                               id={`upload-curr-elec-${room.id}`}
                               type="file"
                               accept="image/*"
-                              className="hidden"
+                              className="sr-only"
                               onChange={(e) => {
                                 const file = e.target.files?.[0];
-                                if (file) handleUploadElecMeterImage(room.id, 'currElecImage', file);
+                                if (file) void handleUploadElecMeterImage(room.id, 'currElecImage', file);
                                 e.target.value = '';
                               }}
                             />
@@ -1043,7 +1099,7 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
                                 title="แนบรูปมิเตอร์ไฟใหม่"
                               >
                                 <Camera className="w-3 h-3" />
-                                <span>แนบรูปใหม่</span>
+                                <span>{uploadingElecPhotoKey === `${room.id}:currElecImage` ? 'กำลังอัปโหลด...' : 'แนบรูปใหม่'}</span>
                               </label>
                             )}
                           </div>
@@ -1431,10 +1487,10 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
                             <div className="font-mono font-bold text-amber-700 text-[11px]">
                               {bill.elecUnits} หน่วย ({formatCurrency(bill.elecAmount)})
                             </div>
-                            {(bill.prevElecMeterImage || bill.currElecMeterImage) && (
+                            {(bill.prevElecMeterImage || bill.currElecMeterImage) ? (
                               <button
                                 type="button"
-                                onClick={() => setPhotoLightboxBill(bill)}
+                                onClick={() => setPhotoLightboxBillId(bill.id)}
                                 className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100/80 hover:bg-amber-200 text-amber-900 border border-amber-300 text-[10px] font-semibold cursor-pointer transition-colors"
                                 title="คลิกเพื่อดูรูปมิเตอร์ไฟเดิม-ใหม่"
                               >
@@ -1443,7 +1499,17 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
                                   ดูรูปมิเตอร์ ({bill.prevElecMeterImage && bill.currElecMeterImage ? 'เดิม+ใหม่' : bill.prevElecMeterImage ? 'เดิม' : 'ใหม่'})
                                 </span>
                               </button>
-                            )}
+                            ) : onUpdateBillMeterImages ? (
+                              <button
+                                type="button"
+                                onClick={() => setPhotoLightboxBillId(bill.id)}
+                                className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white hover:bg-amber-50 text-amber-700 border border-dashed border-amber-300 text-[10px] font-medium cursor-pointer transition-colors"
+                                title="แนบ/ถ่ายรูปมิเตอร์ไฟ"
+                              >
+                                <Camera className="w-3 h-3" />
+                                <span>+ แนบรูปมิเตอร์</span>
+                              </button>
+                            ) : null}
                           </td>
 
                           {/* Water Meter */}
@@ -1992,6 +2058,7 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
               onOpenInvoiceModal(bill);
             }}
             onUpdateBillStatus={onUpdateBillStatus}
+            onUpdateBillMeterImages={onUpdateBillMeterImages}
             onDeleteBill={onDeleteBill}
             onGoToRecordMeter={() => {
               setSelectedRoomForHistory(null);
@@ -2032,17 +2099,43 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
         );
       })()}
 
-      {/* Electricity Meter Photo Comparison Lightbox (All Bills Read Mode) */}
+      {/* Electricity Meter Photo Comparison Lightbox (All Bills Mode) */}
       {photoLightboxBill && (
         <MeterPhotoLightboxModal
           isOpen={true}
-          onClose={() => setPhotoLightboxBill(null)}
+          onClose={() => setPhotoLightboxBillId(null)}
           roomNumber={photoLightboxBill.roomNumber}
           monthYear={photoLightboxBill.monthYear}
           prevElecMeter={photoLightboxBill.prevElecMeter}
           currElecMeter={photoLightboxBill.currElecMeter}
           prevImage={photoLightboxBill.prevElecMeterImage}
           currImage={photoLightboxBill.currElecMeterImage}
+          onUploadPrev={
+            onUpdateBillMeterImages
+              ? async (file) => {
+                  const base64 = await compressImageToBase64(file, 760, 0.7);
+                  onUpdateBillMeterImages(photoLightboxBill.id, { prevElecMeterImage: base64 });
+                }
+              : undefined
+          }
+          onUploadCurr={
+            onUpdateBillMeterImages
+              ? async (file) => {
+                  const base64 = await compressImageToBase64(file, 760, 0.7);
+                  onUpdateBillMeterImages(photoLightboxBill.id, { currElecMeterImage: base64 });
+                }
+              : undefined
+          }
+          onRemovePrev={
+            onUpdateBillMeterImages
+              ? () => onUpdateBillMeterImages(photoLightboxBill.id, { prevElecMeterImage: null })
+              : undefined
+          }
+          onRemoveCurr={
+            onUpdateBillMeterImages
+              ? () => onUpdateBillMeterImages(photoLightboxBill.id, { currElecMeterImage: null })
+              : undefined
+          }
         />
       )}
     </div>
