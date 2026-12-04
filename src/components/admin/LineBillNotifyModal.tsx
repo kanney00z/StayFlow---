@@ -3,8 +3,8 @@ import { motion, AnimatePresence } from 'motion/react';
 import { 
   Send, MessageCircle, Copy, Check, ExternalLink, 
   AlertCircle, AlertTriangle, CheckCircle2, Clock, Sparkles, 
-  CreditCard, X, Loader2, Share2, Info, FileText,
-  QrCode, Download, Image as ImageIcon
+  CreditCard, X, Loader2, Share2, FileText,
+  QrCode, Download, Image as ImageIcon, Users, UserPlus, RefreshCw, Trash2, Search
 } from 'lucide-react';
 import { UtilityBill, PropertyProfile } from '../../types';
 import { formatCurrency, formatDateThai } from '../../utils/formatters';
@@ -15,10 +15,13 @@ import {
   sendLineBillReminder, 
   getLineShareText, 
   fetchLineBotInfo,
-  fetchLineContacts,
+  syncLineContacts,
+  getStoredLineContacts,
   saveLineContact,
+  deleteLineContact,
   LineContact,
   getStoredLineToken,
+  getLineContactUri,
   DEFAULT_LINE_BOT_BASIC_ID,
   DEFAULT_LINE_BOT_NAME,
   getBillDueStatus
@@ -38,7 +41,8 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
   property,
 }) => {
   const [customNote, setCustomNote] = useState('');
-  const [activeTab, setActiveTab] = useState<'share' | 'bot'>('share');
+  const [activeTab, setActiveTab] = useState<'bot' | 'share'>('bot');
+  const [showTextFallback, setShowTextFallback] = useState(false);
   const [targetUserId, setTargetUserId] = useState(() => {
     return localStorage.getItem('last_line_user_id') || 'Uf8abfa5a3d0c7e8ef445167e555f3cb7';
   });
@@ -59,8 +63,18 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
   const [botInfo, setBotInfo] = useState<any>(null);
   const [isLoadingBot, setIsLoadingBot] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
-  const [lineContacts, setLineContacts] = useState<LineContact[]>([]);
+  const [lineContacts, setLineContacts] = useState<LineContact[]>(() => getStoredLineContacts());
+  const [selectedUserIds, setSelectedUserIds] = useState<string[]>([]);
+  const [isSyncingContacts, setIsSyncingContacts] = useState(false);
+  const [showAddContactForm, setShowAddContactForm] = useState(false);
+  const [newContactUserId, setNewContactUserId] = useState('');
+  const [newContactRoom, setNewContactRoom] = useState('');
+  const [newContactName, setNewContactName] = useState('');
+  const [isAddingContact, setIsAddingContact] = useState(false);
+  const [addContactError, setAddContactError] = useState('');
+  const [contactSearch, setContactSearch] = useState('');
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [copiedBotLink, setCopiedBotLink] = useState(false);
 
   // Generate PromptPay QR Code data URL for instant scanning & saving
   useEffect(() => {
@@ -215,32 +229,52 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
     handleDownloadQR();
   };
 
-  // Initialize target and load bot info
+  // Initialize target and load bot info + LINE contacts
   useEffect(() => {
     if (isOpen && bill) {
       setSendResult(null);
       setCustomNote('');
+      setActiveTab('bot');
+      setShowTextFallback(false);
+      setShowAddContactForm(false);
+      setAddContactError('');
+      setContactSearch('');
+      setNewContactRoom(bill.roomNumber || '');
+      setNewContactName(bill.tenantName || '');
       
       // Default to target from property or saved in storage
-      const savedTarget = localStorage.getItem(`line_uid_${bill.roomNumber}`) || 
-                          localStorage.getItem('last_line_user_id') || 
-                          property.lineNotifyTargetId || 
-                          'Uf8abfa5a3d0c7e8ef445167e555f3cb7';
+      const savedTarget = (
+        localStorage.getItem(`line_uid_${bill.roomNumber}`) || 
+        localStorage.getItem('last_line_user_id') || 
+        property.lineNotifyTargetId || 
+        'Uf8abfa5a3d0c7e8ef445167e555f3cb7'
+      ).trim();
       setTargetUserId(savedTarget);
+      setSelectedUserIds(savedTarget ? [savedTarget] : []);
 
-      // Load bot status & saved LINE contacts
+      // Load bot status & saved LINE contacts (with refresh)
       setIsLoadingBot(true);
       Promise.all([
         fetchLineBotInfo().then((res) => {
           if (res.success && res.bot) setBotInfo(res.bot);
         }),
-        fetchLineContacts().then((contacts) => {
+        syncLineContacts(true).then(({ contacts }) => {
           setLineContacts(contacts);
           const roomMatch = contacts.find(
             c => c.roomNumber && c.roomNumber.toLowerCase() === bill.roomNumber.toLowerCase()
           );
           if (roomMatch && !localStorage.getItem(`line_uid_${bill.roomNumber}`)) {
             setTargetUserId(roomMatch.userId);
+            setSelectedUserIds([roomMatch.userId]);
+          } else if (savedTarget && !contacts.some(c => c.userId === savedTarget)) {
+            // Ensure default/saved target ID appears in contacts with real LINE profile if valid
+            if (savedTarget.startsWith('U') && savedTarget.length >= 30) {
+              saveLineContact(savedTarget, bill.roomNumber, bill.tenantName).then(r => {
+                if (r.success && r.contact) {
+                  setLineContacts(prev => [r.contact!, ...prev.filter(c => c.userId !== r.contact!.userId)]);
+                }
+              });
+            }
           }
         })
       ]).finally(() => setIsLoadingBot(false));
@@ -252,6 +286,81 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
   const dueStatus = getBillDueStatus(bill);
   const shareText = getLineShareText(bill, property, customNote);
   const webhookUrl = typeof window !== 'undefined' ? `${window.location.origin}/api/line/webhook` : '';
+  const botInviteUrl = getLineContactUri(property.lineId || DEFAULT_LINE_BOT_BASIC_ID);
+
+  const handleRefreshContacts = async () => {
+    setIsSyncingContacts(true);
+    try {
+      const { contacts } = await syncLineContacts(true);
+      setLineContacts(contacts);
+    } finally {
+      setIsSyncingContacts(false);
+    }
+  };
+
+  const handleToggleContact = (userId: string) => {
+    setSendResult(null);
+    setSelectedUserIds((prev) => {
+      const exists = prev.includes(userId);
+      const next = exists ? prev.filter(id => id !== userId) : [...prev, userId];
+      if (next.length === 1) {
+        setTargetUserId(next[0]);
+      } else if (next.length === 0) {
+        setTargetUserId('');
+      } else {
+        setTargetUserId(next[next.length - 1]);
+      }
+      return next;
+    });
+  };
+
+  const handleAddLineContact = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanUid = newContactUserId.trim();
+    if (!cleanUid) {
+      setAddContactError('กรุณากรอก LINE User ID (ขึ้นต้นด้วย U... 33 หลัก)');
+      return;
+    }
+    if (cleanUid.startsWith('@') || (!cleanUid.startsWith('U') && !cleanUid.startsWith('C') && !cleanUid.startsWith('R')) || cleanUid.length < 20) {
+      setAddContactError('LINE Bot ใช้เฉพาะ User ID ที่ขึ้นต้นด้วย U... (หรือรหัสกลุ่ม C...) เท่านั้น ไม่ใช่ @ID สำหรับค้นหาเพื่อน');
+      return;
+    }
+    setIsAddingContact(true);
+    setAddContactError('');
+    try {
+      const res = await saveLineContact(
+        cleanUid,
+        newContactRoom.trim() || undefined,
+        newContactName.trim() || undefined,
+        getStoredLineToken(),
+        newContactName.trim() || undefined
+      );
+      if (res.success && res.contact) {
+        setLineContacts(prev => [res.contact!, ...prev.filter(c => c.userId !== res.contact!.userId)]);
+        setSelectedUserIds([res.contact.userId]);
+        setTargetUserId(res.contact.userId);
+        setNewContactUserId('');
+        setShowAddContactForm(false);
+      } else {
+        setAddContactError(res.error || 'ไม่สามารถเพิ่มรายชื่อ LINE นี้ได้');
+      }
+    } finally {
+      setIsAddingContact(false);
+    }
+  };
+
+  const handleRemoveContact = async (e: React.MouseEvent, userId: string) => {
+    e.stopPropagation();
+    await deleteLineContact(userId);
+    setLineContacts(prev => prev.filter(c => c.userId !== userId));
+    setSelectedUserIds(prev => {
+      const next = prev.filter(id => id !== userId);
+      if (targetUserId === userId) {
+        setTargetUserId(next[0] || '');
+      }
+      return next;
+    });
+  };
 
   const handleCopyText = () => {
     try {
@@ -278,71 +387,90 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
     setTimeout(() => setCopiedWebhook(false), 2500);
   };
 
+  const handleCopyBotInviteLink = () => {
+    navigator.clipboard.writeText(botInviteUrl).catch(() => {});
+    setCopiedBotLink(true);
+    setTimeout(() => setCopiedBotLink(false), 2500);
+  };
+
+  const activeRecipientIds = isBroadcast
+    ? []
+    : (selectedUserIds.length > 0
+        ? selectedUserIds
+        : (targetUserId.trim() ? [targetUserId.trim()] : []));
+
+  const selectedContacts = lineContacts.filter(c => activeRecipientIds.includes(c.userId));
+
   const handleSendViaBot = async () => {
     setIsSending(true);
     setSendResult(null);
 
     try {
-      const target = isBroadcast ? undefined : (targetUserId.trim() || undefined);
+      const targets = isBroadcast ? [] : activeRecipientIds;
 
       // Detect if user entered a standard LINE ID (like @kanney88 or kanney88)
-      if (!isBroadcast && target) {
-        const isNotApiId = target.startsWith('@') || 
-          (target.length < 30 && !target.startsWith('U') && !target.startsWith('C') && !target.startsWith('R'));
-        
-        if (isNotApiId) {
-          setSendResult({
-            success: false,
-            message: `ไม่สามารถส่งผ่านบอทได้ เนื่องจาก "${target}" เป็น LINE ID (ไอดีค้นหาเพื่อน) ไม่ใช่ LINE User ID ของบอท\n\n💡 บอท LINE ต้องการ User ID ที่ขึ้นต้นด้วย U... (รหัส 33 หลัก) หรือ Group ID\n\n👉 วิธีที่สะดวกที่สุด: สลับไปที่แท็บ "เปิดแอป LINE / คัดลอกข้อความ" ด้านบน แล้วกดส่งหาคุณ ${target.replace(/^@/, '')} ได้ทันทีโดยไม่ต้องใช้ User ID ครับ`,
-            isLineIdError: true
-          });
-          setIsSending(false);
-          return;
-        }
+      const invalidTarget = targets.find(t =>
+        t.startsWith('@') ||
+        (t.length < 30 && !t.startsWith('U') && !t.startsWith('C') && !t.startsWith('R'))
+      );
+
+      if (!isBroadcast && invalidTarget) {
+        setSendResult({
+          success: false,
+          message: `ไม่สามารถส่งผ่านบอทได้ เนื่องจาก "${invalidTarget}" เป็น LINE ID (ไอดีค้นหาเพื่อน) ไม่ใช่ LINE User ID ของบอท\n\n💡 บอท LINE ต้องการ User ID ที่ขึ้นต้นด้วย U... (รหัส 33 หลัก) หรือ Group ID\n\n👉 วิธีที่สะดวกที่สุด: สลับไปที่แท็บ "ส่งเป็นรูปการ์ด (.PNG)" ด้านบน แล้วคัดลอก/แชร์รูปการ์ดบิลไปวางส่งหาคุณ ${invalidTarget.replace(/^@/, '')} ได้ทันทีเลยครับ`,
+          isLineIdError: true
+        });
+        setIsSending(false);
+        return;
       }
 
       const result = await sendLineBillReminder(bill, property, {
-        targetUserId: target,
+        targetUserId: targets.length === 1 ? targets[0] : undefined,
+        targetUserIds: targets.length > 0 ? targets : undefined,
         broadcast: isBroadcast,
         customNote: customNote.trim() || undefined,
         token: getStoredLineToken()
       });
 
       if (result.success) {
-        if (target) {
-          localStorage.setItem('last_line_user_id', target);
-          localStorage.setItem(`line_uid_${bill.roomNumber}`, target);
-          if (result.recipientContact) {
+        if (targets.length > 0) {
+          localStorage.setItem('last_line_user_id', targets[0]);
+          if (targets.length === 1) {
+            localStorage.setItem(`line_uid_${bill.roomNumber}`, targets[0]);
+          }
+          if (Array.isArray(result.recipientContacts) && result.recipientContacts.length > 0) {
+            setLineContacts(prev => {
+              const updatedIds = new Set(result.recipientContacts!.map(c => c.userId));
+              return [...result.recipientContacts!, ...prev.filter(c => !updatedIds.has(c.userId))];
+            });
+          } else if (result.recipientContact) {
             setLineContacts(prev => {
               const filtered = prev.filter(c => c.userId !== result.recipientContact!.userId);
               return [result.recipientContact!, ...filtered];
             });
-          } else {
-            saveLineContact(target, bill.roomNumber, bill.tenantName).then(r => {
-              if (r.success && r.contact) {
-                setLineContacts(prev => [r.contact!, ...prev.filter(c => c.userId !== r.contact!.userId)]);
-              }
-            });
           }
         }
-        const recName = result.recipientContact?.displayName
-          ? `${result.recipientContact.displayName} (${target})`
-          : target;
+        const namesList = (result.recipientContacts && result.recipientContacts.length > 0
+          ? result.recipientContacts.map(c => c.displayName)
+          : selectedContacts.map(c => c.displayName)
+        ).filter(Boolean);
+        const recSummary = namesList.length > 0 ? namesList.join(', ') : targets.join(', ');
         setSendResult({
           success: true,
           message: isBroadcast 
-            ? 'ส่งการ์ด Flex Card สวยๆ พร้อมรูป QR Code แบบ Broadcast ถึงเพื่อนทุกคนใน LINE OA เรียบร้อยแล้ว!'
-            : (target 
-                ? `ส่งการ์ด Flex Card + รูป QR Code ตรงเข้า LINE คุณ ${recName} สำเร็จเรียบร้อยแล้ว!` 
+            ? 'ส่งการ์ดใบแจ้งหนี้พร้อม QR Code แบบ Broadcast ถึงเพื่อนทุกคนใน LINE OA เรียบร้อยแล้ว!'
+            : (targets.length > 0 
+                ? `ส่งการ์ดใบแจ้งหนี้พร้อม QR Code เข้า LINE คุณ ${recSummary} เรียบร้อยแล้ว!` 
                 : 'ตรวจสอบโครงสร้างการ์ด LINE Bot สำเร็จเรียบร้อย!')
         });
       } else {
         const rawErr = String(result.details?.message || result.error || '');
+        const firstTarget = targets[0] || '';
         let userFriendlyMsg = result.error || 'ส่งข้อความไม่สำเร็จ กรุณาลองใหม่อีกครั้ง หรือใช้ปุ่มส่งรูปการ์ดเข้า LINE';
-        const isNotUserId = target && (target.startsWith('@') || target.length < 30);
+        const isNotUserId = firstTarget && (firstTarget.startsWith('@') || firstTarget.length < 30);
 
         if (isNotUserId && (rawErr.toLowerCase().includes("'to'") || rawErr.includes('The property, \'to\''))) {
-          userFriendlyMsg = `ไอดีผู้รับ "${target || ''}" เป็น LINE ID ค้นหาเพื่อนทั่วไป ไม่ใช่ LINE User ID ของบอท\n\n👉 แนะนำ: สลับไปแท็บ "ส่งรูปการ์ด / แชท LINE" ด้านบน แล้วกด "คัดลอกรูปการ์ดบิล" ไปวางส่งในแชทของคุณ ${target.replace(/^@/, '')} ได้ทันทีเลยครับ`;
+          userFriendlyMsg = `ไอดีผู้รับ "${firstTarget}" เป็น LINE ID ค้นหาเพื่อนทั่วไป ไม่ใช่ LINE User ID ของบอท\n\n👉 แนะนำ: สลับไปแท็บ "ส่งเป็นรูปการ์ด (.PNG)" ด้านบน แล้วกด "คัดลอกรูปการ์ดบิล" ไปวางส่งในแชทของคุณ ${firstTarget.replace(/^@/, '')} ได้ทันทีเลยครับ`;
         }
 
         setSendResult({
@@ -501,10 +629,34 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                             <span className="font-semibold text-slate-900">{formatCurrency(bill.commonFee)}</span>
                           </div>
                         )}
+                        {bill.internetFee > 0 && (
+                          <div className="flex justify-between">
+                            <span>5. ค่าอินเทอร์เน็ต</span>
+                            <span className="font-semibold text-slate-900">{formatCurrency(bill.internetFee)}</span>
+                          </div>
+                        )}
+                        {bill.parkingFee > 0 && (
+                          <div className="flex justify-between">
+                            <span>6. ค่าที่จอดรถ</span>
+                            <span className="font-semibold text-slate-900">{formatCurrency(bill.parkingFee)}</span>
+                          </div>
+                        )}
+                        {bill.trashFee > 0 && (
+                          <div className="flex justify-between">
+                            <span>7. ค่าขยะ</span>
+                            <span className="font-semibold text-slate-900">{formatCurrency(bill.trashFee)}</span>
+                          </div>
+                        )}
                         {bill.otherFees > 0 && (
                           <div className="flex justify-between">
-                            <span>5. {bill.otherFeesNote || 'อื่นๆ'}</span>
+                            <span>8. {bill.otherFeesNote || 'อื่นๆ'}</span>
                             <span className="font-semibold text-slate-900">{formatCurrency(bill.otherFees)}</span>
+                          </div>
+                        )}
+                        {bill.discount > 0 && (
+                          <div className="flex justify-between text-emerald-600">
+                            <span>ส่วนลด</span>
+                            <span className="font-semibold">-{formatCurrency(bill.discount)}</span>
                           </div>
                         )}
                       </div>
@@ -613,11 +765,17 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                 <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-sm space-y-2">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
-                      <div className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-                      <span className="text-xs font-bold text-slate-800">LINE Bot: {DEFAULT_LINE_BOT_NAME}</span>
+                      {isLoadingBot ? (
+                        <Loader2 className="w-3.5 h-3.5 text-emerald-600 animate-spin" />
+                      ) : (
+                        <div className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
+                      )}
+                      <span className="text-xs font-bold text-slate-800">
+                        LINE Bot: {botInfo?.displayName || DEFAULT_LINE_BOT_NAME}
+                      </span>
                     </div>
                     <span className="text-[11px] text-indigo-600 font-mono font-bold bg-indigo-50 px-2 py-0.5 rounded">
-                      {DEFAULT_LINE_BOT_BASIC_ID}
+                      {botInfo?.basicId || DEFAULT_LINE_BOT_BASIC_ID}
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-500 leading-relaxed">
@@ -645,17 +803,17 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        setActiveTab('share');
+                        setActiveTab('bot');
                         setSendResult(null);
                       }}
                       className={`py-2.5 px-3 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-                        activeTab === 'share'
+                        activeTab === 'bot'
                           ? 'bg-white text-emerald-700 shadow-sm border border-emerald-200'
                           : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
-                      <MessageCircle className="w-4 h-4 text-[#06C755]" />
-                      <span>ส่งรูปการ์ด / แชท LINE</span>
+                      <Send className="w-4 h-4 text-[#06C755]" />
+                      <span>ส่งเข้า LINE ทันที (การ์ดบิล)</span>
                       <span className="text-[10px] bg-emerald-100 text-emerald-800 px-1.5 py-0.2 rounded font-semibold hidden sm:inline">
                         แนะนำ
                       </span>
@@ -663,17 +821,17 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                     <button
                       type="button"
                       onClick={() => {
-                        setActiveTab('bot');
+                        setActiveTab('share');
                         setSendResult(null);
                       }}
                       className={`py-2.5 px-3 rounded-lg text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-                        activeTab === 'bot'
+                        activeTab === 'share'
                           ? 'bg-white text-indigo-700 shadow-sm border border-indigo-200'
                           : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
-                      <Send className="w-4 h-4 text-indigo-600" />
-                      <span>ส่งผ่าน LINE Bot (Flex Card)</span>
+                      <ImageIcon className="w-4 h-4 text-indigo-600" />
+                      <span>ส่งเป็นรูปการ์ด (.PNG)</span>
                     </button>
                   </div>
 
@@ -765,36 +923,31 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                         )}
                       </div>
 
-                      {/* Optional Text-Only Fallback (Collapsible/Compact) */}
+                      {/* Optional Text-Only Fallback (Collapsed by default so visual bill card stays primary) */}
                       <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-2">
                         <div className="flex items-center justify-between flex-wrap gap-2">
-                          <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setShowTextFallback(prev => !prev)}
+                            className="text-xs font-semibold text-slate-600 hover:text-slate-900 flex items-center gap-1.5 cursor-pointer"
+                          >
                             <FileText className="w-3.5 h-3.5 text-slate-500" />
-                            <span>ตัวเลือกเสริม: ส่งแบบข้อความตัวอักษร</span>
-                          </label>
-                          <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={handleCopyText}
-                              className="text-[11px] text-slate-700 hover:text-slate-900 font-bold flex items-center gap-1 bg-white border border-slate-200 hover:bg-slate-100 px-2.5 py-1 rounded-lg cursor-pointer transition-colors"
-                            >
-                              {copiedText ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
-                              <span>{copiedText ? 'คัดลอกแล้ว!' : 'คัดลอกข้อความ'}</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={handleShareOrDownloadBillCard}
-                              disabled={isRenderingCard || !billCardDataUrl}
-                              className="text-[11px] bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1 px-2.5 py-1 rounded-lg cursor-pointer transition-colors disabled:opacity-60"
-                            >
-                              <Share2 className="w-3 h-3" />
-                              <span>แชร์รูปการ์ดเข้า LINE</span>
-                            </button>
+                            <span>{showTextFallback ? 'ซ่อนข้อความสำรอง' : 'ดูข้อความสรุปสำรอง (กรณีส่งแบบข้อความ)'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleCopyText}
+                            className="text-[11px] text-slate-700 hover:text-slate-900 font-bold flex items-center gap-1 bg-white border border-slate-200 hover:bg-slate-100 px-2.5 py-1 rounded-lg cursor-pointer transition-colors"
+                          >
+                            {copiedText ? <Check className="w-3 h-3 text-emerald-600" /> : <Copy className="w-3 h-3" />}
+                            <span>{copiedText ? 'คัดลอกแล้ว!' : 'คัดลอกข้อความ'}</span>
+                          </button>
+                        </div>
+                        {showTextFallback && (
+                          <div className="bg-white border border-slate-200 rounded-lg p-2.5 text-[11px] font-sans text-slate-600 leading-relaxed max-h-28 overflow-y-auto whitespace-pre-wrap select-all">
+                            {shareText}
                           </div>
-                        </div>
-                        <div className="bg-white border border-slate-200 rounded-lg p-2.5 text-[11px] font-sans text-slate-600 leading-relaxed max-h-24 overflow-y-auto whitespace-pre-wrap select-all">
-                          {shareText}
-                        </div>
+                        )}
                       </div>
 
                       {/* Helpful Links */}
@@ -848,75 +1001,276 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                         </button>
                       </div>
 
-                      {/* User ID Field & Saved Contacts Picker if not broadcast */}
+                      {/* LINE Contacts Visual Picker & User ID Input */}
                       {!isBroadcast && (
-                        <div className="space-y-2.5 bg-slate-50 p-3 rounded-xl border border-slate-200">
-                          {lineContacts.length > 0 && (
-                            <div className="space-y-1.5">
-                              <span className="text-[11px] font-bold text-slate-700 block">
-                                เลือกผู้รับ LINE ที่เคยเชื่อมต่อแล้ว (คลิกเลือกได้เลย):
-                              </span>
-                              <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
-                                {lineContacts.map((c) => {
-                                  const isSelected = targetUserId.trim() === c.userId;
-                                  return (
-                                    <button
-                                      key={c.userId}
-                                      type="button"
-                                      onClick={() => setTargetUserId(c.userId)}
-                                      className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] transition-all cursor-pointer ${
-                                        isSelected
-                                          ? 'bg-indigo-600 text-white border-indigo-600 font-bold shadow-xs'
-                                          : 'bg-white text-slate-700 border-slate-200 hover:border-indigo-300'
-                                      }`}
-                                    >
-                                      {c.pictureUrl && (
-                                        <img
-                                          src={c.pictureUrl}
-                                          alt=""
-                                          className="w-4 h-4 rounded-full object-cover shrink-0"
-                                        />
-                                      )}
-                                      <span className="truncate max-w-[130px]">{c.displayName}</span>
-                                      {c.roomNumber && (
-                                        <span className={`px-1 rounded text-[10px] ${
-                                          isSelected ? 'bg-indigo-500 text-white' : 'bg-slate-100 text-slate-600'
-                                        }`}>
-                                          ห้อง {c.roomNumber}
-                                        </span>
-                                      )}
-                                    </button>
-                                  );
-                                })}
+                        <div className="space-y-3 bg-slate-50 p-3.5 rounded-2xl border border-slate-200">
+                          {/* Contacts Header + Actions */}
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
+                              <Users className="w-3.5 h-3.5 text-[#06C755]" />
+                              <span>คนใน LINE ที่จะส่งให้ ({lineContacts.length} คน)</span>
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={handleRefreshContacts}
+                                disabled={isSyncingContacts}
+                                className="px-2 py-1 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg text-[11px] font-semibold text-slate-700 flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-60"
+                                title="ดึงรายชื่อและรูปโปรไฟล์ล่าสุดจาก LINE"
+                              >
+                                <RefreshCw className={`w-3 h-3 ${isSyncingContacts ? 'animate-spin text-[#06C755]' : ''}`} />
+                                <span>รีเฟรช</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setShowAddContactForm(prev => !prev);
+                                  setAddContactError('');
+                                }}
+                                className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                              >
+                                <UserPlus className="w-3 h-3" />
+                                <span>{showAddContactForm ? 'ปิดฟอร์ม' : '+ เพิ่มคนใน LINE'}</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Inline Add LINE Person Form */}
+                          {showAddContactForm && (
+                            <form
+                              onSubmit={handleAddLineContact}
+                              className="bg-white border border-emerald-200 rounded-xl p-3 space-y-2 shadow-xs"
+                            >
+                              <div className="text-[11px] font-bold text-emerald-900">
+                                เพิ่มผู้รับ LINE ใหม่เข้ารายการ (ดึงชื่อและรูป LINE ให้อัตโนมัติ)
                               </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                <input
+                                  type="text"
+                                  value={newContactName}
+                                  onChange={(e) => setNewContactName(e.target.value)}
+                                  placeholder="ชื่อผู้เช่า / ชื่อเล่น"
+                                  className="bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:border-emerald-500"
+                                />
+                                <input
+                                  type="text"
+                                  value={newContactRoom}
+                                  onChange={(e) => setNewContactRoom(e.target.value)}
+                                  placeholder="เลขห้อง (เช่น 101)"
+                                  className="bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:border-emerald-500"
+                                />
+                              </div>
+                              <input
+                                type="text"
+                                value={newContactUserId}
+                                onChange={(e) => setNewContactUserId(e.target.value)}
+                                placeholder="วาง LINE User ID ที่ขึ้นต้นด้วย U... (33 หลัก)"
+                                className="w-full bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:outline-none focus:border-emerald-500"
+                              />
+                              {addContactError && (
+                                <p className="text-[11px] text-rose-600 font-medium">{addContactError}</p>
+                              )}
+                              <div className="flex items-center justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setShowAddContactForm(false)}
+                                  className="px-2.5 py-1 text-[11px] text-slate-500 hover:text-slate-700 cursor-pointer"
+                                >
+                                  ยกเลิก
+                                </button>
+                                <button
+                                  type="submit"
+                                  disabled={isAddingContact}
+                                  className="px-3 py-1 bg-[#06C755] hover:bg-[#05b34c] text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer disabled:opacity-60"
+                                >
+                                  {isAddingContact && <Loader2 className="w-3 h-3 animate-spin" />}
+                                  <span>บันทึกเข้าลิสต์</span>
+                                </button>
+                              </div>
+                            </form>
+                          )}
+
+                          {/* Search Bar when there are many contacts */}
+                          {lineContacts.length > 4 && (
+                            <div className="relative">
+                              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                              <input
+                                type="text"
+                                value={contactSearch}
+                                onChange={(e) => setContactSearch(e.target.value)}
+                                placeholder="ค้นหาชื่อ LINE หรือเลขห้อง..."
+                                className="w-full bg-white border border-slate-200 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-800 focus:outline-none focus:border-emerald-500"
+                              />
                             </div>
                           )}
 
-                          <div className="flex items-center justify-between">
-                            <label className="text-xs font-bold text-slate-800">
-                              LINE User ID ของผู้เช่า:
-                            </label>
-                            {targetUserId && targetUserId !== 'Uf8abfa5a3d0c7e8ef445167e555f3cb7' && (
-                              <button
-                                type="button"
-                                onClick={() => setTargetUserId('Uf8abfa5a3d0c7e8ef445167e555f3cb7')}
-                                className="text-[10px] text-indigo-600 hover:underline font-semibold cursor-pointer"
-                              >
-                                ใช้รหัส Uf8abfa5...
-                              </button>
-                            )}
+                          {/* Contact Cards Grid */}
+                          {lineContacts.length > 0 ? (
+                            <div className="space-y-1.5 max-h-44 overflow-y-auto pr-0.5">
+                              {lineContacts
+                                .filter((c) => {
+                                  if (!contactSearch.trim()) return true;
+                                  const q = contactSearch.trim().toLowerCase();
+                                  return (
+                                    c.displayName.toLowerCase().includes(q) ||
+                                    (c.roomNumber || '').toLowerCase().includes(q) ||
+                                    (c.tenantName || '').toLowerCase().includes(q)
+                                  );
+                                })
+                                .map((c) => {
+                                  const isSelected = activeRecipientIds.includes(c.userId);
+                                  const initials = (c.displayName || 'L').slice(0, 1).toUpperCase();
+                                  return (
+                                    <div
+                                      key={c.userId}
+                                      role="button"
+                                      tabIndex={0}
+                                      onClick={() => handleToggleContact(c.userId)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter' || e.key === ' ') {
+                                          e.preventDefault();
+                                          handleToggleContact(c.userId);
+                                        }
+                                      }}
+                                      className={`group flex items-center justify-between gap-2.5 p-2 rounded-xl border transition-all cursor-pointer ${
+                                        isSelected
+                                          ? 'bg-emerald-50 border-emerald-500 ring-1 ring-emerald-500/30 shadow-xs'
+                                          : 'bg-white border-slate-200 hover:border-emerald-300'
+                                      }`}
+                                    >
+                                      <div className="flex items-center gap-2.5 min-w-0">
+                                        {c.pictureUrl ? (
+                                          <img
+                                            src={c.pictureUrl}
+                                            alt={c.displayName}
+                                            className="w-9 h-9 rounded-full object-cover border border-slate-200 shrink-0"
+                                          />
+                                        ) : (
+                                          <div className="w-9 h-9 rounded-full bg-emerald-100 text-emerald-700 font-bold text-xs flex items-center justify-center shrink-0">
+                                            {initials}
+                                          </div>
+                                        )}
+                                        <div className="min-w-0">
+                                          <div className="flex items-center gap-1.5 flex-wrap">
+                                            <span className="text-xs font-bold text-slate-900 truncate max-w-[140px]">
+                                              {c.displayName}
+                                            </span>
+                                            {c.roomNumber && (
+                                              <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                                isSelected ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-600'
+                                              }`}>
+                                                ห้อง {c.roomNumber}
+                                              </span>
+                                            )}
+                                          </div>
+                                          <div className="text-[10px] text-slate-400 font-mono truncate">
+                                            {c.userId.slice(0, 10)}...{c.userId.slice(-6)}
+                                            {c.lastMessage ? ` • "${c.lastMessage}"` : ''}
+                                          </div>
+                                        </div>
+                                      </div>
+
+                                      <div className="flex items-center gap-1.5 shrink-0">
+                                        <span className={`w-5 h-5 rounded-full flex items-center justify-center border text-[10px] font-bold transition-colors ${
+                                          isSelected
+                                            ? 'bg-[#06C755] border-[#06C755] text-white'
+                                            : 'bg-white border-slate-300 text-transparent'
+                                        }`}>
+                                          <Check className="w-3 h-3" />
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={(e) => handleRemoveContact(e, c.userId)}
+                                          className="p-1 rounded-lg text-slate-300 hover:text-rose-500 hover:bg-rose-50 opacity-0 group-hover:opacity-100 transition-all cursor-pointer"
+                                          title="ลบออกจากรายการ"
+                                        >
+                                          <Trash2 className="w-3.5 h-3.5" />
+                                        </button>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                            </div>
+                          ) : (
+                            <div className="bg-white border border-dashed border-slate-300 rounded-xl p-3 text-center text-[11px] text-slate-500 space-y-1">
+                              <div>ยังไม่มีรายชื่อผู้เช่าใน LINE OA</div>
+                              <div>กด "+ เพิ่มคนใน LINE" หรือให้ผู้เช่าทักบอท {DEFAULT_LINE_BOT_BASIC_ID} เพื่อดึงชื่อขึ้นอัตโนมัติ</div>
+                            </div>
+                          )}
+
+                          {/* Selected Recipient Summary Banner */}
+                          {selectedContacts.length > 0 && (
+                            <div className="bg-white border border-emerald-200 rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <span className="text-[11px] font-bold text-emerald-700 shrink-0">กำลังจะส่งให้:</span>
+                                <div className="flex items-center gap-1.5 truncate">
+                                  {selectedContacts.slice(0, 3).map(sc => (
+                                    <span key={sc.userId} className="inline-flex items-center gap-1 bg-emerald-50 border border-emerald-200 text-emerald-900 px-2 py-0.5 rounded-full text-[11px] font-bold">
+                                      {sc.pictureUrl && (
+                                        <img src={sc.pictureUrl} alt="" className="w-3.5 h-3.5 rounded-full object-cover" />
+                                      )}
+                                      <span className="truncate max-w-[90px]">{sc.displayName}</span>
+                                    </span>
+                                  ))}
+                                  {selectedContacts.length > 3 && (
+                                    <span className="text-[11px] font-bold text-emerald-700">
+                                      +{selectedContacts.length - 3} คน
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                              {selectedContacts.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedUserIds([]);
+                                    setTargetUserId('');
+                                  }}
+                                  className="text-[10px] text-slate-400 hover:text-slate-700 shrink-0 cursor-pointer"
+                                >
+                                  ล้างทั้งหมด
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Manual User ID field (synced with selection) */}
+                          <div className="pt-1 border-t border-slate-200/80 space-y-1.5">
+                            <div className="flex items-center justify-between">
+                              <label className="text-[11px] font-bold text-slate-700">
+                                หรือระบุ LINE User ID โดยตรง:
+                              </label>
+                              {lineContacts.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const allIds = lineContacts.map(c => c.userId);
+                                    setSelectedUserIds(allIds);
+                                    if (allIds[0]) setTargetUserId(allIds[0]);
+                                  }}
+                                  className="text-[10px] text-emerald-700 hover:underline font-bold cursor-pointer"
+                                >
+                                  เลือกทุกคนในลิสต์ ({lineContacts.length})
+                                </button>
+                              )}
+                            </div>
+                            <input
+                              type="text"
+                              value={targetUserId}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setTargetUserId(val);
+                                const trimmed = val.trim();
+                                setSelectedUserIds(trimmed ? [trimmed] : []);
+                              }}
+                              placeholder="ระบุ LINE User ID (ขึ้นต้นด้วย U... 33 หลัก)"
+                              className={`w-full bg-white border rounded-lg px-3 py-1.5 text-xs font-mono text-slate-900 focus:outline-none ${
+                                targetUserId.trim().startsWith('@') || (targetUserId.trim().length > 0 && targetUserId.trim().length < 30 && !targetUserId.trim().startsWith('U') && !targetUserId.trim().startsWith('C'))
+                                  ? 'border-amber-400 bg-amber-50/30 focus:border-amber-500'
+                                  : 'border-slate-200 focus:border-emerald-500'
+                              }`}
+                            />
                           </div>
-                          <input
-                            type="text"
-                            value={targetUserId}
-                            onChange={(e) => setTargetUserId(e.target.value)}
-                            placeholder="ระบุ LINE User ID (ขึ้นต้นด้วย U... 33 หลัก)"
-                            className={`w-full bg-white border rounded-lg px-3 py-2 text-xs font-mono text-slate-900 focus:outline-none ${
-                              targetUserId.trim().startsWith('@') || (targetUserId.trim().length > 0 && targetUserId.trim().length < 30 && !targetUserId.trim().startsWith('U') && !targetUserId.trim().startsWith('C'))
-                                ? 'border-amber-400 bg-amber-50/30 focus:border-amber-500'
-                                : 'border-indigo-200 focus:border-indigo-500'
-                            }`}
-                          />
 
                           {/* Friendly hint when user types personal LINE ID */}
                           {(targetUserId.trim().startsWith('@') || (targetUserId.trim().length > 0 && targetUserId.trim().length < 30 && !targetUserId.trim().startsWith('U') && !targetUserId.trim().startsWith('C') && !targetUserId.trim().startsWith('R'))) && (
@@ -934,30 +1288,35 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                                 className="text-[11px] bg-[#06C755] hover:bg-[#05b34c] text-white font-bold px-3 py-1.5 rounded-lg flex items-center gap-1 cursor-pointer transition-all"
                               >
                                 <ImageIcon className="w-3.5 h-3.5" />
-                                <span>สลับไปแท็บ "ส่งรูปการ์ด" (วางส่งคนนี้ได้ทันที)</span>
+                                <span>สลับไปแท็บ "ส่งเป็นรูปการ์ด (.PNG)" (วางส่งคนนี้ได้ทันที)</span>
                               </button>
                             </div>
                           )}
 
-                          <p className="text-[11px] text-slate-500 flex items-center gap-1">
-                            <Info className="w-3 h-3 text-indigo-500 shrink-0" />
-                            <span>บอทจะส่งการ์ด Flex Message + รูป QR Code สแกนจ่ายตรงเข้าแชทผู้เช่าทันที (ไม่ต้องกดลิงก์)</span>
-                          </p>
-
-                          {webhookUrl && (
-                            <div className="pt-1.5 border-t border-slate-200 flex items-center justify-between gap-2 text-[10px] text-slate-500">
-                              <span className="truncate">
-                                💡 ดึงผู้เช่าที่ทัก LINE OA อัตโนมัติด้วย Webhook:
-                              </span>
+                          {/* Quick Invite & Webhook Helper */}
+                          <div className="pt-1.5 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500">
+                            <span className="truncate">
+                              💡 ให้ผู้เช่าทักแชทบอท {DEFAULT_LINE_BOT_BASIC_ID} ชื่อและรูปจะขึ้นในลิสต์อัตโนมัติ
+                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
                               <button
                                 type="button"
-                                onClick={handleCopyWebhookUrl}
-                                className="shrink-0 px-2 py-0.5 bg-white hover:bg-slate-100 border border-slate-200 rounded font-semibold text-indigo-600 cursor-pointer"
+                                onClick={handleCopyBotInviteLink}
+                                className="px-2 py-0.5 bg-white hover:bg-emerald-50 border border-emerald-200 rounded font-semibold text-emerald-700 cursor-pointer"
                               >
-                                {copiedWebhook ? 'คัดลอก URL แล้ว!' : 'คัดลอก Webhook URL'}
+                                {copiedBotLink ? 'คัดลอกลิงก์บอทแล้ว!' : 'คัดลอกลิงก์ให้ผู้เช่าทักบอท'}
                               </button>
+                              {webhookUrl && (
+                                <button
+                                  type="button"
+                                  onClick={handleCopyWebhookUrl}
+                                  className="px-2 py-0.5 bg-white hover:bg-slate-100 border border-slate-200 rounded font-semibold text-indigo-600 cursor-pointer"
+                                >
+                                  {copiedWebhook ? 'คัดลอก URL แล้ว!' : 'Webhook URL'}
+                                </button>
+                              )}
                             </div>
-                          )}
+                          </div>
                         </div>
                       )}
 
@@ -966,24 +1325,50 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                         type="button"
                         onClick={handleSendViaBot}
                         disabled={isSending}
-                        className="w-full py-3 bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-500 hover:to-indigo-600 disabled:opacity-75 active:scale-[0.99] text-white font-bold rounded-xl text-sm flex items-center justify-center gap-2 shadow-lg shadow-indigo-950/20 transition-all cursor-pointer"
+                        className="w-full py-3.5 bg-[#06C755] hover:bg-[#05b34c] disabled:opacity-75 active:scale-[0.99] text-white font-bold rounded-xl text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-950/20 transition-all cursor-pointer"
                       >
                         {isSending ? (
                           <>
                             <Loader2 className="w-4 h-4 animate-spin" />
-                            <span>กำลังส่งข้อความผ่าน LINE Bot...</span>
+                            <span>กำลังส่งการ์ดบิลเข้า LINE...</span>
                           </>
                         ) : (
                           <>
                             <Send className="w-4 h-4" />
                             <span>
                               {isBroadcast 
-                                ? 'ส่ง Broadcast ถึงเพื่อนทุกคนใน LINE OA' 
-                                : 'ส่งการ์ดแจ้งหนี้ผ่าน LINE Bot ทันที'}
+                                ? 'ส่งบิลการ์ดนี้แบบ Broadcast ทุกคนใน LINE OA' 
+                                : selectedContacts.length === 1
+                                  ? `ส่งบิลการ์ดนี้ให้ "${selectedContacts[0].displayName}" ทาง LINE ทันที`
+                                  : selectedContacts.length > 1
+                                    ? `ส่งบิลการ์ดนี้ให้ ${selectedContacts.length} คนที่เลือกทาง LINE ทันที`
+                                    : 'ส่งบิลการ์ดนี้เข้า LINE ทันที'}
                             </span>
                           </>
                         )}
                       </button>
+
+                      {/* 1-Click PNG Card Image Quick Actions for 1-on-1 Personal LINE Chat */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                        <button
+                          type="button"
+                          onClick={handleCopyBillCardImage}
+                          disabled={isRenderingCard}
+                          className="py-2.5 px-3 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                        >
+                          {copiedCardImg ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <ImageIcon className="w-3.5 h-3.5 text-emerald-700" />}
+                          <span>{copiedCardImg ? 'คัดลอกรูปบิลแล้ว!' : 'คัดลอกรูปการ์ด+QR (วางใน LINE)'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleShareOrDownloadBillCard}
+                          disabled={isRenderingCard || !billCardDataUrl}
+                          className="py-2.5 px-3 bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                        >
+                          <Share2 className="w-3.5 h-3.5 text-slate-600" />
+                          <span>แชร์ / บันทึกรูปการ์ด (.PNG)</span>
+                        </button>
+                      </div>
                     </motion.div>
                   )}
                 </div>

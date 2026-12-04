@@ -353,9 +353,54 @@ app.get('/api/health', (req: Request, res: Response) => {
   res.json({ status: 'ok', serverTime: new Date().toISOString() });
 });
 
-// 1b. LINE Contacts Management (Captured via Webhook or saved manually)
-app.get('/api/line/contacts', (req: Request, res: Response) => {
-  res.json({ success: true, contacts: lineContacts });
+// 1b. LINE Contacts Management (Captured via Webhook, Followers API, or saved manually)
+app.get('/api/line/contacts', async (req: Request, res: Response) => {
+  const shouldRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  const token = getActiveLineToken(req.query.token as string);
+  let followersSupported = false;
+
+  if (shouldRefresh && token) {
+    try {
+      const folResp = await fetch('https://api.line.me/v2/bot/followers/ids?limit=100', {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (folResp.ok) {
+        followersSupported = true;
+        const folData: any = await folResp.json();
+        const ids: string[] = Array.isArray(folData?.userIds) ? folData.userIds : [];
+        for (const uid of ids.slice(0, 50)) {
+          if (typeof uid !== 'string' || !uid.trim()) continue;
+          const existing = lineContacts.find(c => c.userId === uid);
+          if (!existing || !existing.pictureUrl || existing.displayName.startsWith('ผู้ใช้ LINE')) {
+            const prof = await fetchLineUserProfile(uid, token);
+            upsertLineContact({
+              userId: uid,
+              displayName: prof?.displayName,
+              pictureUrl: prof?.pictureUrl
+            });
+          }
+        }
+      }
+    } catch {
+      // Non-fatal: unverified LINE OA accounts restrict followers/ids
+    }
+
+    // Refresh existing contacts that are missing profile picture or displayName
+    for (const c of lineContacts.slice(0, 30)) {
+      if (!c.pictureUrl || c.displayName.startsWith('ผู้ใช้ LINE')) {
+        const prof = await fetchLineUserProfile(c.userId, token);
+        if (prof?.displayName || prof?.pictureUrl) {
+          upsertLineContact({
+            userId: c.userId,
+            displayName: prof.displayName,
+            pictureUrl: prof.pictureUrl
+          });
+        }
+      }
+    }
+  }
+
+  res.json({ success: true, contacts: lineContacts, followersSupported });
 });
 
 app.post('/api/line/contacts', async (req: Request, res: Response) => {
@@ -571,6 +616,7 @@ app.post('/api/line/send-bill', async (req: Request, res: Response) => {
       bill, 
       property, 
       targetUserId, 
+      targetUserIds,
       broadcast = false, 
       customMessage,
       token: customToken 
@@ -583,32 +629,23 @@ app.post('/api/line/send-bill', async (req: Request, res: Response) => {
       return;
     }
 
-    // Build the gorgeous Flex Message Bubble
+    // Build the Flex Message Bubble matching the visual bill card preview (includes embedded PromptPay QR)
     const flexMessage = createBillFlexMessage(bill, property, customMessage);
-
-    // Also attach a standalone high-res PromptPay QR image message when PromptPay ID is present
-    // so tenants can tap & save the QR image directly in LINE chat
     const messages: any[] = [flexMessage];
-    const cleanPromptPay = (property?.promptPayId || '').toString().replace(/[^0-9]/g, '');
-    if (cleanPromptPay.length >= 9) {
-      const qrPayload = generatePromptPayPayload(cleanPromptPay, Number(bill.grandTotal) || 0);
-      if (qrPayload) {
-        const qrPreview = `https://quickchart.io/qr?size=400&margin=2&format=png&text=${encodeURIComponent(qrPayload)}`;
-        const qrOriginal = `https://quickchart.io/qr?size=600&margin=3&format=png&text=${encodeURIComponent(qrPayload)}`;
-        messages.push({
-          type: 'image',
-          originalContentUrl: qrOriginal,
-          previewImageUrl: qrPreview
-        });
-      }
-    }
+
+    const normalizedIds: string[] = Array.isArray(targetUserIds)
+      ? Array.from(new Set(targetUserIds.map((x: any) => String(x || '').trim()).filter(Boolean)))
+      : (targetUserId && typeof targetUserId === 'string' && targetUserId.trim() ? [targetUserId.trim()] : []);
 
     let endpoint = '';
     let payload: any = {};
 
-    if (targetUserId && targetUserId.trim()) {
+    if (normalizedIds.length > 1 && normalizedIds.every(id => id.startsWith('U'))) {
+      endpoint = 'https://api.line.me/v2/bot/message/multicast';
+      payload = { to: normalizedIds, messages };
+    } else if (normalizedIds.length >= 1) {
       endpoint = 'https://api.line.me/v2/bot/message/push';
-      payload = { to: targetUserId.trim(), messages };
+      payload = { to: normalizedIds[0], messages };
     } else if (broadcast) {
       endpoint = 'https://api.line.me/v2/bot/message/broadcast';
       payload = { messages };
@@ -618,41 +655,54 @@ app.post('/api/line/send-bill', async (req: Request, res: Response) => {
       payload = { messages };
     }
 
-    const response = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`
-      },
-      body: JSON.stringify(payload)
-    });
+    const sendLineRequest = async (ep: string, bodyPayload: any) => {
+      const response = await fetch(ep, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify(bodyPayload)
+      });
+      const respText = await response.text();
+      let respData = {};
+      try {
+        respData = respText ? JSON.parse(respText) : {};
+      } catch {
+        respData = { raw: respText };
+      }
+      return { ok: response.ok, status: response.status, respData };
+    };
 
-    const respText = await response.text();
-    let respData = {};
-    try {
-      respData = respText ? JSON.parse(respText) : {};
-    } catch {
-      respData = { raw: respText };
+    let resultCall = await sendLineRequest(endpoint, payload);
+
+    // If multiple non-User IDs (e.g. mix of Group ID + User ID), push remaining ones
+    if (resultCall.ok && normalizedIds.length > 1 && endpoint.endsWith('/push')) {
+      for (const extraId of normalizedIds.slice(1)) {
+        await sendLineRequest('https://api.line.me/v2/bot/message/push', { to: extraId, messages });
+      }
     }
 
-    if (!response.ok) {
-      console.error('LINE API Bill error response:', response.status, respData);
+    if (!resultCall.ok) {
+      const respData = resultCall.respData;
+      console.error('LINE API Bill error response:', resultCall.status, respData);
       const respStr = JSON.stringify(respData);
       const isToInvalid = respStr.includes("'to'") || (Array.isArray((respData as any)?.details) && (respData as any).details.some((d: any) => d.property === 'to'));
-      
+      const firstId = normalizedIds[0] || targetUserId || '';
+
       let errorMsg = (respData as any)?.message || 'LINE API returned an error';
       if (isToInvalid) {
-        if (targetUserId && (targetUserId.startsWith('@') || targetUserId.length < 30)) {
-          errorMsg = `ไอดีผู้รับ "${targetUserId}" เป็น LINE ID ค้นหาเพื่อนทั่วไป บอทส่งตรงไม่ได้ แนะนำให้เลือก "เปิดส่งในแอป LINE" ด้านบนเพื่อส่งให้ผู้เช่าได้ทันที`;
+        if (firstId && (firstId.startsWith('@') || firstId.length < 30)) {
+          errorMsg = `ไอดีผู้รับ "${firstId}" เป็น LINE ID ค้นหาเพื่อนทั่วไป บอทส่งตรงไม่ได้ แนะนำให้สลับไปแท็บ "ส่งเป็นรูปการ์ด (.PNG)" ด้านบน`;
         } else {
-          errorMsg = `ไม่สามารถส่งถึง LINE User ID "${targetUserId}" ได้ เนื่องจากผู้ใช้นี้ยังไม่ได้กดเพิ่มเพื่อนกับ LINE Official Account ของหอพัก หรือได้บล็อกบอทไว้ (LINE ไม่อนุญาตให้บอทยิงหาคนที่ไม่ได้เป็นเพื่อน)`;
+          errorMsg = `ไม่สามารถส่งถึง LINE User ID "${firstId}" ได้ เนื่องจากผู้ใช้นี้ยังไม่ได้กดเพิ่มเพื่อนกับ LINE Official Account ของหอพัก หรือได้บล็อกบอทไว้`;
         }
       } else if (Array.isArray((respData as any)?.details) && (respData as any).details.length > 0) {
         const detailMsgs = (respData as any).details.map((d: any) => `${d.property ? d.property + ': ' : ''}${d.message}`).join(', ');
         errorMsg = `LINE แจ้งข้อผิดพลาด: ${detailMsgs}`;
       }
 
-      res.status(response.status).json({
+      res.status(resultCall.status).json({
         success: false,
         error: errorMsg,
         details: respData
@@ -660,24 +710,29 @@ app.post('/api/line/send-bill', async (req: Request, res: Response) => {
       return;
     }
 
-    let recipientContact: LineContactRecord | null = null;
-    if (targetUserId && targetUserId.trim()) {
-      const cleanUid = targetUserId.trim();
+    const recipientContacts: LineContactRecord[] = [];
+    for (const cleanUid of normalizedIds) {
       const profile = await fetchLineUserProfile(cleanUid, token);
-      recipientContact = upsertLineContact({
+      const saved = upsertLineContact({
         userId: cleanUid,
         displayName: profile?.displayName,
         pictureUrl: profile?.pictureUrl,
-        roomNumber: bill?.roomNumber ? String(bill.roomNumber) : undefined,
-        tenantName: bill?.tenantName ? String(bill.tenantName) : undefined
+        roomNumber: normalizedIds.length === 1 && bill?.roomNumber ? String(bill.roomNumber) : undefined,
+        tenantName: normalizedIds.length === 1 && bill?.tenantName ? String(bill.tenantName) : undefined
       });
+      recipientContacts.push(saved);
     }
 
     res.json({
       success: true,
-      mode: endpoint.includes('broadcast') ? (broadcast ? 'broadcast' : 'validated') : 'push',
-      recipient: targetUserId || (broadcast ? 'all_friends' : 'syntax_validated'),
-      recipientContact,
+      mode: endpoint.includes('multicast')
+        ? 'multicast'
+        : endpoint.includes('broadcast')
+          ? (broadcast ? 'broadcast' : 'validated')
+          : 'push',
+      recipient: normalizedIds.length > 0 ? normalizedIds.join(', ') : (broadcast ? 'all_friends' : 'syntax_validated'),
+      recipientContact: recipientContacts[0] || null,
+      recipientContacts,
       flexMessage
     });
   } catch (err: any) {
@@ -926,30 +981,30 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
       ? '#E11D48'
       : '#F59E0B';
 
-  // Construct item rows
+  // Construct item rows matching visual bill card preview
   const itemRows: any[] = [
     {
       type: 'box',
       layout: 'horizontal',
       contents: [
         { type: 'text', text: '1. ค่าเช่าห้องพัก', size: 'xs', color: '#475569', flex: 6 },
-        { type: 'text', text: `฿ ${formatMoney(bill.roomRentAmount)}`, size: 'xs', color: '#0F172A', weight: 'bold', align: 'end', flex: 4 }
+        { type: 'text', text: `฿${formatMoney(bill.roomRentAmount)}`, size: 'xs', color: '#0F172A', weight: 'bold', align: 'end', flex: 4 }
       ]
     },
     {
       type: 'box',
       layout: 'horizontal',
       contents: [
-        { type: 'text', text: `2. ค่าน้ำประปา (${bill.waterUnits || 0} หน่วย)`, size: 'xs', color: '#475569', flex: 6 },
-        { type: 'text', text: `฿ ${formatMoney(bill.waterAmount)}`, size: 'xs', color: '#0F172A', weight: 'bold', align: 'end', flex: 4 }
+        { type: 'text', text: `2. ค่าน้ำ (${bill.waterUnits || 0} หน่วย)`, size: 'xs', color: '#475569', flex: 6 },
+        { type: 'text', text: `฿${formatMoney(bill.waterAmount)}`, size: 'xs', color: '#0F172A', weight: 'bold', align: 'end', flex: 4 }
       ]
     },
     {
       type: 'box',
       layout: 'horizontal',
       contents: [
-        { type: 'text', text: `3. ค่าไฟฟ้า (${bill.elecUnits || 0} หน่วย)`, size: 'xs', color: '#475569', flex: 6 },
-        { type: 'text', text: `฿ ${formatMoney(bill.elecAmount)}`, size: 'xs', color: '#0F172A', weight: 'bold', align: 'end', flex: 4 }
+        { type: 'text', text: `3. ค่าไฟ (${bill.elecUnits || 0} หน่วย)`, size: 'xs', color: '#475569', flex: 6 },
+        { type: 'text', text: `฿${formatMoney(bill.elecAmount)}`, size: 'xs', color: '#0F172A', weight: 'bold', align: 'end', flex: 4 }
       ]
     }
   ];
@@ -960,7 +1015,7 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
       layout: 'horizontal',
       contents: [
         { type: 'text', text: '4. ค่าส่วนกลาง', size: 'xs', color: '#475569', flex: 6 },
-        { type: 'text', text: `฿ ${formatMoney(bill.commonFee)}`, size: 'xs', color: '#0F172A', weight: 'bold', align: 'end', flex: 4 }
+        { type: 'text', text: `฿${formatMoney(bill.commonFee)}`, size: 'xs', color: '#0F172A', weight: 'bold', align: 'end', flex: 4 }
       ]
     });
   }
@@ -971,7 +1026,7 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
       layout: 'horizontal',
       contents: [
         { type: 'text', text: '5. ค่าอินเทอร์เน็ต', size: 'xs', color: '#475569', flex: 6 },
-        { type: 'text', text: `฿ ${formatMoney(bill.internetFee)}`, size: 'xs', color: '#0F172A', weight: 'bold', align: 'end', flex: 4 }
+        { type: 'text', text: `฿${formatMoney(bill.internetFee)}`, size: 'xs', color: '#0F172A', weight: 'bold', align: 'end', flex: 4 }
       ]
     });
   }
@@ -982,7 +1037,7 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
       layout: 'horizontal',
       contents: [
         { type: 'text', text: '6. ค่าที่จอดรถ', size: 'xs', color: '#475569', flex: 6 },
-        { type: 'text', text: `฿ ${formatMoney(bill.parkingFee)}`, size: 'xs', color: '#0F172A', weight: 'bold', align: 'end', flex: 4 }
+        { type: 'text', text: `฿${formatMoney(bill.parkingFee)}`, size: 'xs', color: '#0F172A', weight: 'bold', align: 'end', flex: 4 }
       ]
     });
   }
@@ -993,7 +1048,7 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
       layout: 'horizontal',
       contents: [
         { type: 'text', text: '7. ค่าขยะ', size: 'xs', color: '#475569', flex: 6 },
-        { type: 'text', text: `฿ ${formatMoney(bill.trashFee)}`, size: 'xs', color: '#0F172A', weight: 'bold', align: 'end', flex: 4 }
+        { type: 'text', text: `฿${formatMoney(bill.trashFee)}`, size: 'xs', color: '#0F172A', weight: 'bold', align: 'end', flex: 4 }
       ]
     });
   }
@@ -1005,7 +1060,7 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
       layout: 'horizontal',
       contents: [
         { type: 'text', text: `8. ${otherNote}`, size: 'xs', color: '#475569', flex: 6 },
-        { type: 'text', text: `฿ ${formatMoney(bill.otherFees)}`, size: 'xs', color: '#0F172A', weight: 'bold', align: 'end', flex: 4 }
+        { type: 'text', text: `฿${formatMoney(bill.otherFees)}`, size: 'xs', color: '#0F172A', weight: 'bold', align: 'end', flex: 4 }
       ]
     });
   }
@@ -1016,7 +1071,7 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
       layout: 'horizontal',
       contents: [
         { type: 'text', text: 'ส่วนลดพิเศษ', size: 'xs', color: '#10B981', flex: 6 },
-        { type: 'text', text: `- ฿ ${formatMoney(bill.discount)}`, size: 'xs', color: '#10B981', weight: 'bold', align: 'end', flex: 4 }
+        { type: 'text', text: `-฿${formatMoney(bill.discount)}`, size: 'xs', color: '#10B981', weight: 'bold', align: 'end', flex: 4 }
       ]
     });
   }
@@ -1037,6 +1092,7 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
             type: 'box',
             layout: 'horizontal',
             alignItems: 'center',
+            justifyContent: 'space-between',
             contents: [
               {
                 type: 'text',
@@ -1044,17 +1100,18 @@ function createBillFlexMessage(bill: any, property: any, customNote?: string) {
                 weight: 'bold',
                 color: '#CBD5E1',
                 size: 'sm',
-                flex: 7
+                flex: 1
               },
               {
                 type: 'box',
                 layout: 'vertical',
+                flex: 0,
                 backgroundColor: headerStatusColor,
-                cornerRadius: '12px',
+                cornerRadius: '14px',
                 paddingStart: '10px',
                 paddingEnd: '10px',
-                paddingTop: '3px',
-                paddingBottom: '3px',
+                paddingTop: '4px',
+                paddingBottom: '4px',
                 contents: [
                   {
                     type: 'text',

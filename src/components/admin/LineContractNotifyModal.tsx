@@ -90,24 +90,6 @@ export const LineContractNotifyModal: React.FC<LineContractNotifyModalProps> = (
     }
   };
 
-  const handleOpenLineShare = () => {
-    handleCopyText();
-    try {
-      const newWindow = window.open(shareUrl, '_blank', 'noopener,noreferrer');
-      if (!newWindow || newWindow.closed || typeof newWindow.closed === 'undefined') {
-        setSendResult({
-          success: true,
-          message: 'คัดลอกข้อความสัญญาลงคลิปบอร์ดแล้ว! กรุณานำไปวางส่งในแอป LINE ได้ทันที'
-        });
-      }
-    } catch {
-      setSendResult({
-        success: true,
-        message: 'คัดลอกข้อความสัญญาลงคลิปบอร์ดแล้ว! กรุณานำไปวางส่งในแอป LINE ได้ทันที'
-      });
-    }
-  };
-
   const handleSendViaBot = async () => {
     if (!isBroadcast && !targetUserId.trim()) {
       setSendResult({
@@ -531,8 +513,12 @@ export const LineContractNotifyModal: React.FC<LineContractNotifyModalProps> = (
           {/* Footer */}
           <div className="bg-slate-50 px-5 py-3 border-t border-slate-200 flex items-center justify-between text-xs text-slate-500">
             <div className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-              <span>LINE OA: <strong className="text-slate-800">{botInfo?.displayName || DEFAULT_LINE_BOT_NAME}</strong> ({DEFAULT_LINE_BOT_BASIC_ID})</span>
+              {isLoadingBot ? (
+                <Loader2 className="w-3.5 h-3.5 text-emerald-600 animate-spin" />
+              ) : (
+                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+              )}
+              <span>LINE OA: <strong className="text-slate-800">{botInfo?.displayName || DEFAULT_LINE_BOT_NAME}</strong> ({botInfo?.basicId || DEFAULT_LINE_BOT_BASIC_ID})</span>
             </div>
             <button
               type="button"

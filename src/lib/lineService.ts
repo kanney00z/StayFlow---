@@ -175,12 +175,16 @@ export interface LineContact {
   updatedAt: number;
 }
 
-export async function fetchLineContacts(): Promise<LineContact[]> {
+const STORAGE_KEY_LINE_CONTACTS = 'stayflow_line_contacts';
+
+export function getStoredLineContacts(): LineContact[] {
   try {
-    const res = await fetch('/api/line/contacts');
-    const result = await parseSafeResponse<{ contacts?: LineContact[] }>(res);
-    if (result.success && Array.isArray(result.data?.contacts)) {
-      return result.data.contacts;
+    if (typeof window !== 'undefined') {
+      const raw = window.localStorage.getItem(STORAGE_KEY_LINE_CONTACTS);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
     }
   } catch {
     // Ignore
@@ -188,44 +192,127 @@ export async function fetchLineContacts(): Promise<LineContact[]> {
   return [];
 }
 
+export function saveStoredLineContacts(contacts: LineContact[]): void {
+  try {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(STORAGE_KEY_LINE_CONTACTS, JSON.stringify(contacts));
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+function mergeContacts(primary: LineContact[], secondary: LineContact[]): LineContact[] {
+  const map = new Map<string, LineContact>();
+  for (const c of secondary) {
+    if (c?.userId) map.set(c.userId, c);
+  }
+  for (const c of primary) {
+    if (!c?.userId) continue;
+    const prev = map.get(c.userId);
+    map.set(c.userId, {
+      userId: c.userId,
+      displayName: (c.displayName && !c.displayName.startsWith('ผู้ใช้ LINE')) ? c.displayName : (prev?.displayName || c.displayName),
+      pictureUrl: c.pictureUrl || prev?.pictureUrl,
+      roomNumber: c.roomNumber || prev?.roomNumber,
+      tenantName: c.tenantName || prev?.tenantName,
+      lastMessage: c.lastMessage || prev?.lastMessage,
+      updatedAt: Math.max(c.updatedAt || 0, prev?.updatedAt || 0)
+    });
+  }
+  return Array.from(map.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+
+export async function syncLineContacts(
+  refresh: boolean = false,
+  customToken?: string
+): Promise<{ contacts: LineContact[]; followersSupported: boolean }> {
+  const local = getStoredLineContacts();
+  try {
+    const token = customToken || getStoredLineToken();
+    const qs = refresh
+      ? `?refresh=1&token=${encodeURIComponent(token)}`
+      : '';
+    const res = await fetch(`/api/line/contacts${qs}`);
+    const result = await parseSafeResponse<{ contacts?: LineContact[]; followersSupported?: boolean }>(res);
+    if (result.success && Array.isArray(result.data?.contacts)) {
+      const merged = mergeContacts(result.data.contacts, local);
+      saveStoredLineContacts(merged);
+      return {
+        contacts: merged,
+        followersSupported: Boolean(result.data?.followersSupported)
+      };
+    }
+  } catch {
+    // Ignore
+  }
+  return { contacts: local, followersSupported: false };
+}
+
+export async function fetchLineContacts(): Promise<LineContact[]> {
+  const res = await syncLineContacts(false);
+  return res.contacts;
+}
+
 export async function saveLineContact(
   userId: string,
   roomNumber?: string,
   tenantName?: string,
-  customToken?: string
+  customToken?: string,
+  displayName?: string
 ): Promise<{ success: boolean; contact?: LineContact; profileFound?: boolean; error?: string }> {
+  const cleanId = userId.trim();
+  const token = customToken || getStoredLineToken();
+  const fallbackContact: LineContact = {
+    userId: cleanId,
+    displayName: displayName?.trim() || `ผู้ใช้ LINE (${cleanId.slice(0, 8)}...)`,
+    roomNumber: roomNumber?.trim() || undefined,
+    tenantName: tenantName?.trim() || undefined,
+    updatedAt: Date.now()
+  };
+
   try {
-    const token = customToken || getStoredLineToken();
     const res = await fetch('/api/line/contacts', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId, roomNumber, tenantName, token })
+      body: JSON.stringify({ userId: cleanId, roomNumber, tenantName, displayName, token })
     });
     const result = await parseSafeResponse<{ contact?: LineContact; profileFound?: boolean }>(res, 'บันทึกผู้รับ LINE ไม่สำเร็จ');
-    if (!result.success) {
+    if (result.success && result.data?.contact) {
+      const merged = mergeContacts([result.data.contact], getStoredLineContacts());
+      saveStoredLineContacts(merged);
+      return {
+        success: true,
+        contact: result.data.contact,
+        profileFound: result.data?.profileFound
+      };
+    }
+    if (!result.isStaticOrNoBackend) {
       return { success: false, error: result.error };
     }
-    return {
-      success: true,
-      contact: result.data?.contact,
-      profileFound: result.data?.profileFound
-    };
-  } catch (err: any) {
-    return { success: false, error: err.message };
+  } catch {
+    // Fallback to local save below if backend unreachable
   }
+
+  const merged = mergeContacts([fallbackContact], getStoredLineContacts());
+  saveStoredLineContacts(merged);
+  return { success: true, contact: fallbackContact, profileFound: false };
 }
 
 export async function deleteLineContact(userId: string): Promise<boolean> {
+  const nextLocal = getStoredLineContacts().filter(c => c.userId !== userId);
+  saveStoredLineContacts(nextLocal);
   try {
     const res = await fetch(`/api/line/contacts/${encodeURIComponent(userId)}`, { method: 'DELETE' });
     return res.ok;
   } catch {
-    return false;
+    return true;
   }
 }
 
 export interface SendBillOptions {
   targetUserId?: string; // specific LINE user ID (U...) or group ID (C... / R...)
+  targetUserIds?: string[]; // multiple selected LINE recipients
   broadcast?: boolean; // broadcast to all friends of the bot
   customNote?: string;
   token?: string;
@@ -235,7 +322,7 @@ export async function sendLineBillReminder(
   bill: UtilityBill,
   property: PropertyProfile,
   options: SendBillOptions = {}
-): Promise<{ success: boolean; mode?: string; recipient?: string; recipientContact?: LineContact | null; error?: string; isStaticOrNoBackend?: boolean; details?: any }> {
+): Promise<{ success: boolean; mode?: string; recipient?: string; recipientContact?: LineContact | null; recipientContacts?: LineContact[]; error?: string; isStaticOrNoBackend?: boolean; details?: any }> {
   try {
     const token = options.token || getStoredLineToken();
     const res = await fetch('/api/line/send-bill', {
@@ -245,6 +332,7 @@ export async function sendLineBillReminder(
         bill,
         property,
         targetUserId: options.targetUserId,
+        targetUserIds: options.targetUserIds,
         broadcast: options.broadcast || false,
         customMessage: options.customNote,
         token
