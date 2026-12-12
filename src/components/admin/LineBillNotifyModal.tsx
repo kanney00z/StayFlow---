@@ -304,18 +304,27 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
     }
   }, [isOpen, bill?.id, bill?.roomNumber, property.lineNotifyTargetId]);
 
-  // Auto-refresh LINE contacts immediately if webhook receives a new friend/message while modal is open
+  // Auto-refresh LINE contacts immediately if webhook receives a new friend/message (via SSE or Supabase Realtime)
   useEffect(() => {
     if (!isOpen) return;
-    return subscribeToServerSync((evt) => {
+    const refreshContactsNow = () => {
+      syncLineContacts(true).then((syncRes) => {
+        const { contacts, ...meta } = syncRes;
+        setContactSyncMeta(meta);
+        setLineContacts(contacts);
+      });
+    };
+    const unsubscribeSse = subscribeToServerSync((evt) => {
       if (evt.reason === 'line_contact_added') {
-        syncLineContacts(true).then((syncRes) => {
-          const { contacts, ...meta } = syncRes;
-          setContactSyncMeta(meta);
-          setLineContacts(contacts);
-        });
+        refreshContactsNow();
       }
     });
+    const onSupabaseContacts = () => refreshContactsNow();
+    window.addEventListener('stayflow:line-contacts-updated', onSupabaseContacts);
+    return () => {
+      unsubscribeSse();
+      window.removeEventListener('stayflow:line-contacts-updated', onSupabaseContacts);
+    };
   }, [isOpen]);
 
   if (!isOpen || !bill) return null;
@@ -1277,19 +1286,31 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                                       ? `LINE OA มีเพื่อนทั้งหมด ${contactSyncMeta.totalFollowers} คน (แสดงในรายการแล้ว ${lineContacts.length} คน — ยังไม่ขึ้นอีก ${missingFollowersCount} คน)`
                                       : 'ทำไมคนที่เพิ่งแอด LINE ยังไม่ขึ้นอัตโนมัติ?'}
                                   </div>
-                                  <p className="text-amber-800 leading-relaxed">
-                                    1. บัญชี LINE OA ทั่วไป (ยังไม่ Verified) จะไม่เปิด API ดึงรายชื่อเพื่อนย้อนหลัง — ระบบจะได้ User ID เมื่อ <strong>Webhook</strong> ส่งข้อมูลเข้ามาตอนแอด/ทักเท่านั้น
-                                    <br />
-                                    2. Webhook ปัจจุบันใน LINE ชี้ไปที่:{' '}
-                                    <span className="font-mono bg-amber-100/80 px-1 py-0.5 rounded text-[10px] break-all">
-                                      {contactSyncMeta.webhookEndpoint || 'ยังไม่ได้ตั้งค่า'}
-                                    </span>
-                                    {isPreviewHost && (
-                                      <span className="block text-[10px] text-amber-700 mt-0.5">
-                                        * ลิงก์ Preview ของเครื่องนี้ติดหน้าล็อกอิน Google จึงรับ Webhook ตรงจาก LINE ไม่ได้ (ต้อง Deploy บนโดเมนสาธารณะเช่น Vercel แล้วตั้ง Webhook เป็น /api/line/webhook)
+                                  {contactSyncMeta.isWebhookPointingToApp ? (
+                                    <p className="text-amber-800 leading-relaxed">
+                                      <span className="text-emerald-800 font-semibold">
+                                        ✅ เชื่อมต่อ Webhook ที่ {contactSyncMeta.webhookEndpoint} แล้ว
                                       </span>
-                                    )}
-                                  </p>
+                                      <br />
+                                      เนื่องจากบัญชี LINE OA ทั่วไปไม่เปิดดึงรายชื่อย้อนหลัง ให้ผู้เช่าคนที่แอดไว้ก่อนหน้า{' '}
+                                      <strong>ส่งสติกเกอร์หรือทักข้อความมาที่แชท {DEFAULT_LINE_BOT_BASIC_ID} 1 ครั้ง</strong>{' '}
+                                      ชื่อและรูปจะเด้งขึ้นในลิสต์นี้ให้อัตโนมัติทันทีครับ
+                                    </p>
+                                  ) : (
+                                    <p className="text-amber-800 leading-relaxed">
+                                      1. บัญชี LINE OA ทั่วไป (ยังไม่ Verified) จะไม่เปิด API ดึงรายชื่อเพื่อนย้อนหลัง — ระบบจะได้ User ID เมื่อ <strong>Webhook</strong> ส่งข้อมูลเข้ามาตอนแอด/ทักเท่านั้น
+                                      <br />
+                                      2. Webhook ปัจจุบันใน LINE ชี้ไปที่:{' '}
+                                      <span className="font-mono bg-amber-100/80 px-1 py-0.5 rounded text-[10px] break-all">
+                                        {contactSyncMeta.webhookEndpoint || 'ยังไม่ได้ตั้งค่า'}
+                                      </span>
+                                      {isPreviewHost && (
+                                        <span className="block text-[10px] text-amber-700 mt-0.5">
+                                          * ลิงก์ Preview ของเครื่องนี้ติดหน้าล็อกอิน Google จึงรับ Webhook ตรงจาก LINE ไม่ได้ (ต้อง Deploy บนโดเมนสาธารณะเช่น Vercel แล้วตั้ง Webhook เป็น /api/line/webhook)
+                                        </span>
+                                      )}
+                                    </p>
+                                  )}
                                 </div>
                               </div>
 

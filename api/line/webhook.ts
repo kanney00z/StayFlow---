@@ -21,9 +21,56 @@ async function fetchProfile(userId: string, token: string): Promise<{ displayNam
   }
 }
 
+async function matchRoomByMessage(msgText?: string): Promise<{ roomNumber?: string; tenantName?: string }> {
+  if (!msgText) return {};
+  try {
+    const resp = await fetch(`${SUPABASE_URL}/rest/v1/rooms?select=number,current_tenant`, {
+      headers: {
+        apikey: SUPABASE_KEY,
+        Authorization: `Bearer ${SUPABASE_KEY}`,
+      }
+    });
+    if (!resp.ok) return {};
+    const rooms: any = await resp.json();
+    if (!Array.isArray(rooms)) return {};
+    const lower = msgText.toLowerCase();
+    const found = rooms.find((r: any) => r?.number && lower.includes(String(r.number).toLowerCase()));
+    if (found) {
+      return {
+        roomNumber: String(found.number),
+        tenantName: found.current_tenant?.name || undefined,
+      };
+    }
+  } catch {
+    // Non-fatal
+  }
+  return {};
+}
+
+async function readFallbackStoreContacts(): Promise<any[]> {
+  try {
+    const resp = await fetch(`${SUPABASE_URL}/rest/v1/utility_config?id=eq.line_contacts_store&select=water_calculation_type`, {
+      headers: {
+        apikey: SUPABASE_KEY,
+        Authorization: `Bearer ${SUPABASE_KEY}`,
+      }
+    });
+    if (!resp.ok) return [];
+    const rows: any = await resp.json();
+    const raw = Array.isArray(rows) && rows[0]?.water_calculation_type;
+    if (typeof raw === 'string' && raw.startsWith('[')) {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    }
+  } catch {
+    // Ignore
+  }
+  return [];
+}
+
 async function upsertSupabaseContact(contact: any): Promise<void> {
   try {
-    await fetch(`${SUPABASE_URL}/rest/v1/line_contacts`, {
+    const resp = await fetch(`${SUPABASE_URL}/rest/v1/line_contacts`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -39,6 +86,49 @@ async function upsertSupabaseContact(contact: any): Promise<void> {
         tenant_name: contact.tenantName || null,
         last_message: contact.lastMessage || null,
         updated_at: new Date().toISOString(),
+      }),
+    });
+    if (resp.ok) return;
+  } catch {
+    // Fallback below if table does not exist yet
+  }
+
+  try {
+    const existing = await readFallbackStoreContacts();
+    const map = new Map<string, any>();
+    for (const c of existing) {
+      if (c?.userId) map.set(c.userId, c);
+    }
+    const prev = map.get(contact.userId) || {};
+    map.set(contact.userId, {
+      userId: contact.userId,
+      displayName: (contact.displayName && !contact.displayName.startsWith('ผู้ใช้ LINE')) ? contact.displayName : (prev.displayName || contact.displayName),
+      pictureUrl: contact.pictureUrl || prev.pictureUrl,
+      roomNumber: contact.roomNumber || prev.roomNumber,
+      tenantName: contact.tenantName || prev.tenantName,
+      lastMessage: contact.lastMessage || prev.lastMessage,
+      updatedAt: Date.now(),
+    });
+    const nextList = Array.from(map.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 100);
+    await fetch(`${SUPABASE_URL}/rest/v1/utility_config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: SUPABASE_KEY,
+        Authorization: `Bearer ${SUPABASE_KEY}`,
+        Prefer: 'resolution=merge-duplicates',
+      },
+      body: JSON.stringify({
+        id: 'line_contacts_store',
+        water_rate: 0,
+        elec_rate: 0,
+        common_fee: 0,
+        internet_fee: 0,
+        parking_fee: 0,
+        trash_fee: 0,
+        water_calculation_type: JSON.stringify(nextList),
+        due_day_of_month: 5,
+        updated_at: '1970-01-01T00:00:00.000Z',
       }),
     });
   } catch {
@@ -83,16 +173,21 @@ export default async function handler(req: any, res: any) {
       const isUser = userId.startsWith('U');
       const profile = isUser ? await fetchProfile(userId, token) : null;
       const msgText = ev?.type === 'message' && ev?.message?.type === 'text' ? String(ev.message.text || '').trim() : undefined;
+      const roomMatch = await matchRoomByMessage(msgText);
 
       await upsertSupabaseContact({
         userId,
         displayName: profile?.displayName || (!isUser ? `กลุ่ม LINE (${userId.slice(0, 8)}...)` : `ผู้ใช้ LINE (${userId.slice(0, 8)}...)`),
         pictureUrl: profile?.pictureUrl,
+        roomNumber: roomMatch.roomNumber,
+        tenantName: roomMatch.tenantName,
         lastMessage: msgText || (ev?.type === 'follow' ? 'เพิ่มเพื่อนใหม่' : ev?.type === 'join' ? 'เชิญเข้ากลุ่ม' : undefined),
       });
 
       if (ev?.replyToken && isUser && (ev?.type === 'follow' || (msgText && /^(ลงทะเบียน|ห้อง|id|เช็ค|บิล)/i.test(msgText)))) {
-        const replyText = `👋 สวัสดีครับ คุณ${profile?.displayName || ''}\nระบบบันทึกรายชื่อของคุณเรียบร้อยแล้ว (พิมพ์เลขห้องพักของท่าน เช่น "101" หรือ "Dev" เพื่อให้ระบบผูกห้องรับใบแจ้งหนี้อัตโนมัติ)`;
+        const replyText = roomMatch.roomNumber
+          ? `✅ ลงทะเบียนรับบิลห้อง ${roomMatch.roomNumber} เรียบร้อยแล้วครับ!\n👤 ชื่อ LINE: ${profile?.displayName || '-'}\nรหัสผู้รับ: ${userId}`
+          : `👋 สวัสดีครับ คุณ${profile?.displayName || ''}\nระบบบันทึกรายชื่อของคุณเรียบร้อยแล้ว (พิมพ์เลขห้องพักของท่าน เช่น "101" หรือ "Dev" เพื่อให้ระบบผูกห้องรับใบแจ้งหนี้อัตโนมัติ)`;
         await fetch('https://api.line.me/v2/bot/message/reply', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },

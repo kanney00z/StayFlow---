@@ -648,13 +648,22 @@ END $$;
  */
 async function fetchSingleConfigSafely(supabase: any) {
   try {
-    // 1. Try with order updated_at
-    const res1 = await supabase.from('utility_config').select('*').order('updated_at', { ascending: false }).limit(1);
+    // 1. Try with order updated_at (ignoring internal line_contacts_store sentinel row)
+    const res1 = await supabase
+      .from('utility_config')
+      .select('*')
+      .neq('id', 'line_contacts_store')
+      .order('updated_at', { ascending: false })
+      .limit(1);
     if (!res1.error && res1.data && res1.data.length > 0) return res1.data[0];
   } catch {}
   try {
     // 2. Try simple select
-    const res2 = await supabase.from('utility_config').select('*').limit(1);
+    const res2 = await supabase
+      .from('utility_config')
+      .select('*')
+      .neq('id', 'line_contacts_store')
+      .limit(1);
     if (!res2.error && res2.data && res2.data.length > 0) return res2.data[0];
   } catch {}
   return null;
@@ -1094,7 +1103,8 @@ export async function saveUtilityConfigToCloud(config: UtilityRateConfig): Promi
 
     const { data: existingRows } = await supabase
       .from('utility_config')
-      .select('id');
+      .select('id')
+      .neq('id', 'line_contacts_store');
 
     if (existingRows && existingRows.length > 0) {
       cachedConfigRowId = String(existingRows[0].id);

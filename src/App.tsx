@@ -514,6 +514,10 @@ export default function App() {
         }
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'utility_config' }, (payload: any) => {
+        if (payload.new && payload.new.id === 'line_contacts_store') {
+          window.dispatchEvent(new CustomEvent('stayflow:line-contacts-updated'));
+          return;
+        }
         if (Date.now() - lastLocalSaveTimestamp.current < 2500) return;
         if (payload.new) {
           const c = payload.new;

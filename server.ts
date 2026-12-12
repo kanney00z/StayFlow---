@@ -382,7 +382,148 @@ async function fetchLineWebhookEndpointInfo(token: string): Promise<{ endpoint: 
   }
 }
 
-function upsertLineContact(record: Partial<LineContactRecord> & { userId: string }): LineContactRecord {
+const SUPABASE_LINE_URL =
+  process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || 'https://iyiwangdlyquteukhhva.supabase.co';
+const SUPABASE_LINE_KEY =
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  process.env.SUPABASE_ANON_KEY ||
+  process.env.VITE_SUPABASE_ANON_KEY ||
+  'sb_publishable_GNoGpqaIcb1nEvpjEF96oQ_eeyr5P2r';
+
+async function readSupabaseFallbackContacts(): Promise<LineContactRecord[]> {
+  try {
+    const resp = await fetch(`${SUPABASE_LINE_URL}/rest/v1/utility_config?id=eq.line_contacts_store&select=water_calculation_type`, {
+      headers: {
+        apikey: SUPABASE_LINE_KEY,
+        Authorization: `Bearer ${SUPABASE_LINE_KEY}`,
+      }
+    });
+    if (!resp.ok) return [];
+    const rows: any = await resp.json();
+    const raw = Array.isArray(rows) && rows[0]?.water_calculation_type;
+    if (typeof raw === 'string' && raw.startsWith('[')) {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    }
+  } catch {
+    // Non-fatal
+  }
+  return [];
+}
+
+async function writeSupabaseFallbackContacts(list: LineContactRecord[]): Promise<void> {
+  try {
+    await fetch(`${SUPABASE_LINE_URL}/rest/v1/utility_config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: SUPABASE_LINE_KEY,
+        Authorization: `Bearer ${SUPABASE_LINE_KEY}`,
+        Prefer: 'resolution=merge-duplicates',
+      },
+      body: JSON.stringify({
+        id: 'line_contacts_store',
+        water_rate: 0,
+        elec_rate: 0,
+        common_fee: 0,
+        internet_fee: 0,
+        parking_fee: 0,
+        trash_fee: 0,
+        water_calculation_type: JSON.stringify(list.slice(0, 100)),
+        due_day_of_month: 5,
+        updated_at: '1970-01-01T00:00:00.000Z',
+      }),
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function readSupabaseLineContacts(): Promise<LineContactRecord[]> {
+  let tableContacts: LineContactRecord[] = [];
+  try {
+    const resp = await fetch(`${SUPABASE_LINE_URL}/rest/v1/line_contacts?select=*&order=updated_at.desc`, {
+      headers: {
+        apikey: SUPABASE_LINE_KEY,
+        Authorization: `Bearer ${SUPABASE_LINE_KEY}`,
+      }
+    });
+    if (resp.ok) {
+      const rows: any = await resp.json();
+      if (Array.isArray(rows)) {
+        tableContacts = rows.map((r: any) => ({
+          userId: r.user_id,
+          displayName: r.display_name,
+          pictureUrl: r.picture_url || undefined,
+          roomNumber: r.room_number || undefined,
+          tenantName: r.tenant_name || undefined,
+          lastMessage: r.last_message || undefined,
+          updatedAt: r.updated_at ? new Date(r.updated_at).getTime() : Date.now(),
+        }));
+      }
+    }
+  } catch {
+    // Table may not exist yet
+  }
+  const fallbackContacts = await readSupabaseFallbackContacts();
+  const mergedMap = new Map<string, LineContactRecord>();
+  for (const c of [...fallbackContacts, ...tableContacts]) {
+    if (c?.userId) mergedMap.set(c.userId, c);
+  }
+  return Array.from(mergedMap.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+}
+
+async function syncLineContactToSupabase(contact: LineContactRecord): Promise<void> {
+  try {
+    const resp = await fetch(`${SUPABASE_LINE_URL}/rest/v1/line_contacts`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: SUPABASE_LINE_KEY,
+        Authorization: `Bearer ${SUPABASE_LINE_KEY}`,
+        Prefer: 'resolution=merge-duplicates',
+      },
+      body: JSON.stringify({
+        user_id: contact.userId,
+        display_name: contact.displayName,
+        picture_url: contact.pictureUrl || null,
+        room_number: contact.roomNumber || null,
+        tenant_name: contact.tenantName || null,
+        last_message: contact.lastMessage || null,
+        updated_at: new Date(contact.updatedAt || Date.now()).toISOString(),
+      }),
+    });
+    if (resp.ok) return;
+  } catch {
+    // Fallback below
+  }
+  const current = await readSupabaseFallbackContacts();
+  const map = new Map<string, LineContactRecord>();
+  for (const c of current) {
+    if (c?.userId) map.set(c.userId, c);
+  }
+  map.set(contact.userId, contact);
+  const nextList = Array.from(map.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  await writeSupabaseFallbackContacts(nextList);
+}
+
+async function deleteLineContactFromSupabase(userId: string): Promise<void> {
+  try {
+    await fetch(`${SUPABASE_LINE_URL}/rest/v1/line_contacts?user_id=eq.${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
+      headers: {
+        apikey: SUPABASE_LINE_KEY,
+        Authorization: `Bearer ${SUPABASE_LINE_KEY}`,
+      },
+    });
+  } catch {
+    // Non-fatal
+  }
+  const current = await readSupabaseFallbackContacts();
+  await writeSupabaseFallbackContacts(current.filter((c) => c.userId !== userId));
+}
+
+function upsertLineContact(record: Partial<LineContactRecord> & { userId: string }, syncCloud: boolean = true): LineContactRecord {
   const existingIdx = lineContacts.findIndex(c => c.userId === record.userId);
   const existing = existingIdx >= 0 ? lineContacts[existingIdx] : undefined;
   const merged: LineContactRecord = {
@@ -392,7 +533,7 @@ function upsertLineContact(record: Partial<LineContactRecord> & { userId: string
     roomNumber: record.roomNumber !== undefined ? record.roomNumber : existing?.roomNumber,
     tenantName: record.tenantName !== undefined ? record.tenantName : existing?.tenantName,
     lastMessage: record.lastMessage !== undefined ? record.lastMessage : existing?.lastMessage,
-    updatedAt: Date.now()
+    updatedAt: record.updatedAt || Date.now()
   };
   if (existingIdx >= 0) {
     lineContacts[existingIdx] = merged;
@@ -401,6 +542,9 @@ function upsertLineContact(record: Partial<LineContactRecord> & { userId: string
   }
   lineContacts.sort((a, b) => b.updatedAt - a.updatedAt);
   saveLineContactsToDisk();
+  if (syncCloud) {
+    void syncLineContactToSupabase(merged);
+  }
   return merged;
 }
 
@@ -423,6 +567,16 @@ app.get('/api/line/contacts', async (req: Request, res: Response) => {
   let blocks: number | null = null;
   let webhookEndpoint = '';
   let webhookActive = false;
+
+  // Always pull shared LINE contacts from Supabase so Vercel webhook captures show up immediately
+  try {
+    const cloudContacts = await readSupabaseLineContacts();
+    for (const cc of cloudContacts) {
+      upsertLineContact(cc, false);
+    }
+  } catch {
+    // Non-fatal
+  }
 
   if (shouldRefresh && token) {
     const [insights, whInfo] = await Promise.all([
@@ -505,7 +659,7 @@ app.post('/api/line/contacts', async (req: Request, res: Response) => {
     }
     const cleanId = userId.trim();
     const token = getActiveLineToken(customToken);
-    const profile = await fetchLineUserProfile(cleanId, token);
+    const profile = cleanId.startsWith('U') ? await fetchLineUserProfile(cleanId, token) : null;
     const saved = upsertLineContact({
       userId: cleanId,
       displayName: profile?.displayName || displayName,
@@ -513,16 +667,18 @@ app.post('/api/line/contacts', async (req: Request, res: Response) => {
       roomNumber: roomNumber?.toString().trim() || undefined,
       tenantName: tenantName?.toString().trim() || undefined,
     });
+    await syncLineContactToSupabase(saved);
     res.json({ success: true, contact: saved, profileFound: Boolean(profile) });
   } catch (err: any) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-app.delete('/api/line/contacts/:userId', (req: Request, res: Response) => {
+app.delete('/api/line/contacts/:userId', async (req: Request, res: Response) => {
   const userId = req.params.userId;
   lineContacts = lineContacts.filter(c => c.userId !== userId);
   saveLineContactsToDisk();
+  await deleteLineContactFromSupabase(userId);
   res.json({ success: true });
 });
 

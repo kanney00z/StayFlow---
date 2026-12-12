@@ -70,9 +70,31 @@ async function fetchWebhookEndpointInfo(token: string): Promise<{ endpoint: stri
   }
 }
 
-async function readSupabaseContacts(): Promise<any[]> {
+function mergeContactLists(a: any[], b: any[]): any[] {
+  const map = new Map<string, any>();
+  for (const c of [...b, ...a]) {
+    if (!c?.userId) continue;
+    const prev = map.get(c.userId);
+    if (!prev) {
+      map.set(c.userId, c);
+    } else {
+      map.set(c.userId, {
+        userId: c.userId,
+        displayName: (c.displayName && !c.displayName.startsWith('ผู้ใช้ LINE')) ? c.displayName : (prev.displayName || c.displayName),
+        pictureUrl: c.pictureUrl || prev.pictureUrl,
+        roomNumber: c.roomNumber || prev.roomNumber,
+        tenantName: c.tenantName || prev.tenantName,
+        lastMessage: c.lastMessage || prev.lastMessage,
+        updatedAt: Math.max(Number(c.updatedAt || 0), Number(prev.updatedAt || 0)),
+      });
+    }
+  }
+  return Array.from(map.values()).sort((x, y) => (y.updatedAt || 0) - (x.updatedAt || 0));
+}
+
+async function readFallbackStoreContacts(): Promise<any[]> {
   try {
-    const resp = await fetch(`${SUPABASE_URL}/rest/v1/line_contacts?select=*&order=updated_at.desc`, {
+    const resp = await fetch(`${SUPABASE_URL}/rest/v1/utility_config?id=eq.line_contacts_store&select=water_calculation_type`, {
       headers: {
         apikey: SUPABASE_KEY,
         Authorization: `Bearer ${SUPABASE_KEY}`,
@@ -80,24 +102,78 @@ async function readSupabaseContacts(): Promise<any[]> {
     });
     if (!resp.ok) return [];
     const rows: any = await resp.json();
-    if (!Array.isArray(rows)) return [];
-    return rows.map((r: any) => ({
-      userId: r.user_id,
-      displayName: r.display_name,
-      pictureUrl: r.picture_url || undefined,
-      roomNumber: r.room_number || undefined,
-      tenantName: r.tenant_name || undefined,
-      lastMessage: r.last_message || undefined,
-      updatedAt: r.updated_at ? new Date(r.updated_at).getTime() : Date.now(),
-    }));
+    const raw = Array.isArray(rows) && rows[0]?.water_calculation_type;
+    if (typeof raw === 'string' && raw.startsWith('[')) {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    }
   } catch {
-    return [];
+    // Ignore
   }
+  return [];
+}
+
+async function writeFallbackStoreContacts(list: any[]): Promise<void> {
+  try {
+    await fetch(`${SUPABASE_URL}/rest/v1/utility_config`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: SUPABASE_KEY,
+        Authorization: `Bearer ${SUPABASE_KEY}`,
+        Prefer: 'resolution=merge-duplicates',
+      },
+      body: JSON.stringify({
+        id: 'line_contacts_store',
+        water_rate: 0,
+        elec_rate: 0,
+        common_fee: 0,
+        internet_fee: 0,
+        parking_fee: 0,
+        trash_fee: 0,
+        water_calculation_type: JSON.stringify(list.slice(0, 100)),
+        due_day_of_month: 5,
+        updated_at: '1970-01-01T00:00:00.000Z',
+      }),
+    });
+  } catch {
+    // Non-fatal
+  }
+}
+
+async function readSupabaseContacts(): Promise<any[]> {
+  let tableContacts: any[] = [];
+  try {
+    const resp = await fetch(`${SUPABASE_URL}/rest/v1/line_contacts?select=*&order=updated_at.desc`, {
+      headers: {
+        apikey: SUPABASE_KEY,
+        Authorization: `Bearer ${SUPABASE_KEY}`,
+      }
+    });
+    if (resp.ok) {
+      const rows: any = await resp.json();
+      if (Array.isArray(rows)) {
+        tableContacts = rows.map((r: any) => ({
+          userId: r.user_id,
+          displayName: r.display_name,
+          pictureUrl: r.picture_url || undefined,
+          roomNumber: r.room_number || undefined,
+          tenantName: r.tenant_name || undefined,
+          lastMessage: r.last_message || undefined,
+          updatedAt: r.updated_at ? new Date(r.updated_at).getTime() : Date.now(),
+        }));
+      }
+    }
+  } catch {
+    // Table may not exist yet
+  }
+  const fallbackContacts = await readFallbackStoreContacts();
+  return mergeContactLists(tableContacts, fallbackContacts);
 }
 
 async function upsertSupabaseContact(contact: any): Promise<void> {
   try {
-    await fetch(`${SUPABASE_URL}/rest/v1/line_contacts`, {
+    const resp = await fetch(`${SUPABASE_URL}/rest/v1/line_contacts`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -115,9 +191,13 @@ async function upsertSupabaseContact(contact: any): Promise<void> {
         updated_at: new Date(contact.updatedAt || Date.now()).toISOString(),
       }),
     });
+    if (resp.ok) return;
   } catch {
-    // Non-fatal if table does not exist yet
+    // Fallback below
   }
+  const current = await readFallbackStoreContacts();
+  const merged = mergeContactLists([contact], current);
+  await writeFallbackStoreContacts(merged);
 }
 
 async function deleteSupabaseContact(userId: string): Promise<void> {
@@ -132,6 +212,9 @@ async function deleteSupabaseContact(userId: string): Promise<void> {
   } catch {
     // Non-fatal
   }
+  const current = await readFallbackStoreContacts();
+  const filtered = current.filter((c: any) => c.userId !== userId);
+  await writeFallbackStoreContacts(filtered);
 }
 
 export default async function handler(req: any, res: any) {
@@ -193,6 +276,23 @@ export default async function handler(req: any, res: any) {
         }
       } catch {
         // Non-fatal
+      }
+
+      // Refresh profiles for contacts missing displayName or avatar
+      for (const c of Array.from(byId.values()).slice(0, 30)) {
+        if (c.userId.startsWith('U') && (!c.pictureUrl || !c.displayName || c.displayName.startsWith('ผู้ใช้ LINE'))) {
+          const prof = await fetchProfile(c.userId, token);
+          if (prof?.displayName || prof?.pictureUrl) {
+            const updated = {
+              ...c,
+              displayName: prof.displayName || c.displayName,
+              pictureUrl: prof.pictureUrl || c.pictureUrl,
+              updatedAt: c.updatedAt || Date.now(),
+            };
+            byId.set(c.userId, updated);
+            await upsertSupabaseContact(updated);
+          }
+        }
       }
     }
 
