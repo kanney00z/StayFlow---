@@ -1,11 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { 
   MessageCircle, CheckCircle2, AlertCircle, RefreshCw, 
-  Send, Key, ShieldCheck, HelpCircle, ExternalLink, Sparkles
+  Send, Key, ExternalLink, Sparkles
 } from 'lucide-react';
 import { PropertyProfile } from '../../types';
 import { 
   fetchLineBotInfo, 
+  syncLineContacts,
   getStoredLineToken, 
   saveStoredLineToken, 
   getStoredLineTargetId, 
@@ -15,6 +16,7 @@ import {
   DEFAULT_LINE_BOT_BASIC_ID,
   DEFAULT_LINE_BOT_NAME,
   LineBotInfoResponse,
+  LineContactsSyncResult,
   buildSafeLineShareUrl
 } from '../../lib/lineService';
 
@@ -30,6 +32,7 @@ export const LineSettingsSection: React.FC<LineSettingsSectionProps> = ({
   const [tokenInput, setTokenInput] = useState(() => getStoredLineToken());
   const [targetIdInput, setTargetIdInput] = useState(() => getStoredLineTargetId() || property.lineNotifyTargetId || '');
   const [botInfo, setBotInfo] = useState<LineBotInfoResponse | null>(null);
+  const [contactsStatus, setContactsStatus] = useState<LineContactsSyncResult | null>(null);
   const [loadingInfo, setLoadingInfo] = useState(false);
   const [testSending, setTestSending] = useState(false);
   const [testResult, setTestResult] = useState<{ success: boolean; message: string; isStatic?: boolean } | null>(null);
@@ -43,8 +46,13 @@ export const LineSettingsSection: React.FC<LineSettingsSectionProps> = ({
   const loadBotStatus = async (overrideToken?: string) => {
     setLoadingInfo(true);
     try {
-      const info = await fetchLineBotInfo(overrideToken || tokenInput);
+      const activeTok = overrideToken || tokenInput;
+      const [info, syncRes] = await Promise.all([
+        fetchLineBotInfo(activeTok),
+        syncLineContacts(true, activeTok)
+      ]);
       setBotInfo(info);
+      setContactsStatus(syncRes);
     } catch (err: any) {
       setBotInfo({
         success: false,
@@ -181,14 +189,19 @@ export const LineSettingsSection: React.FC<LineSettingsSectionProps> = ({
             </div>
           </div>
 
-          {/* Quota */}
+          {/* Quota & Followers */}
           <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-xs">
-            <div className="text-[11px] text-slate-400 font-medium">โควต้าข้อความฟรีรายเดือน</div>
+            <div className="text-[11px] text-slate-400 font-medium">โควต้า & ผู้ติดตามใน LINE OA</div>
             <div className="text-sm font-bold text-slate-900 mt-0.5">
               {botInfo?.quota ? `${botInfo.quota.value} ข้อความ/เดือน` : '300 ข้อความ/เดือน'}
+              {contactsStatus?.totalFollowers !== null && contactsStatus?.totalFollowers !== undefined
+                ? ` • เพื่อน ${contactsStatus.totalFollowers} คน`
+                : ''}
             </div>
-            <div className="text-[11px] text-slate-500 mt-0.5">
-              รีเซ็ตใหม่ทุกวันที่ 1 ของเดือน
+            <div className="text-[11px] text-slate-500 mt-0.5 truncate" title={contactsStatus?.webhookEndpoint || ''}>
+              {contactsStatus?.webhookEndpoint
+                ? `Webhook: ${contactsStatus.webhookEndpoint}`
+                : 'รีเซ็ตใหม่ทุกวันที่ 1 ของเดือน'}
             </div>
           </div>
         </div>

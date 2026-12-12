@@ -573,6 +573,17 @@ CREATE TABLE IF NOT EXISTS public.utility_bills (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
 );
 
+-- 7. ตารางรายชื่อผู้ติดต่อ LINE (LINE Contacts captured via Webhook)
+CREATE TABLE IF NOT EXISTS public.line_contacts (
+    user_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    picture_url TEXT,
+    room_number TEXT,
+    tenant_name TEXT,
+    last_message TEXT,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
+);
+
 -- ==========================================
 -- 🔐 ปรับสิทธิ์ RLS ให้เข้าถึงได้โดยตรง (Disable RLS เพื่อความเสถียรสูงสุดสำหรับ Anon Key)
 -- ==========================================
@@ -582,6 +593,7 @@ ALTER TABLE public.rooms DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.tenants DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.bookings DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.utility_bills DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.line_contacts DISABLE ROW LEVEL SECURITY;
 
 -- อัปเดตคอลัมน์ในกรณีที่ตารางถูกสร้างไว้ก่อนหน้านี้ (Schema Migration)
 ALTER TABLE IF EXISTS public.rooms ADD COLUMN IF NOT EXISTS deposit_monthly NUMERIC DEFAULT 5000;

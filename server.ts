@@ -289,11 +289,22 @@ interface LineContactRecord {
 const LINE_CONTACTS_FILE = path.join(DATA_DIR, 'line_contacts.json');
 let lineContacts: LineContactRecord[] = [];
 try {
-  if (fs.existsSync(LINE_CONTACTS_FILE)) {
-    const raw = fs.readFileSync(LINE_CONTACTS_FILE, 'utf-8');
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) lineContacts = parsed;
+  const fromFile: LineContactRecord[] = fs.existsSync(LINE_CONTACTS_FILE)
+    ? (JSON.parse(fs.readFileSync(LINE_CONTACTS_FILE, 'utf-8')) || [])
+    : [];
+  const fromState: LineContactRecord[] = Array.isArray(inMemoryState?.lineContacts)
+    ? inMemoryState.lineContacts
+    : [];
+  const mergedMap = new Map<string, LineContactRecord>();
+  for (const c of [...fromState, ...(Array.isArray(fromFile) ? fromFile : [])]) {
+    if (c && typeof c.userId === 'string' && c.userId.trim()) {
+      const prev = mergedMap.get(c.userId);
+      if (!prev || (c.updatedAt || 0) >= (prev.updatedAt || 0)) {
+        mergedMap.set(c.userId, c);
+      }
+    }
   }
+  lineContacts = Array.from(mergedMap.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 } catch {
   lineContacts = [];
 }
@@ -303,6 +314,10 @@ function saveLineContactsToDisk() {
     fs.writeFileSync(LINE_CONTACTS_FILE, JSON.stringify(lineContacts, null, 2), 'utf-8');
   } catch (err) {
     console.warn('Could not persist LINE contacts:', err);
+  }
+  if (inMemoryState && typeof inMemoryState === 'object') {
+    inMemoryState.lineContacts = lineContacts;
+    persistStateToDisk();
   }
 }
 
@@ -319,6 +334,51 @@ async function fetchLineUserProfile(userId: string, token: string): Promise<{ di
     };
   } catch {
     return null;
+  }
+}
+
+async function fetchLineFollowerInsights(token: string): Promise<{ totalFollowers: number | null; targetedReaches: number | null; blocks: number | null }> {
+  // LINE Insight API uses JST (UTC+9) date format YYYYMMDD
+  const now = Date.now();
+  const candidates = [0, 1, 2].map((daysAgo) => {
+    const jstDate = new Date(now + 9 * 60 * 60 * 1000 - daysAgo * 86400000);
+    return jstDate.toISOString().slice(0, 10).replace(/-/g, '');
+  });
+
+  for (const dateStr of candidates) {
+    try {
+      const resp = await fetch(`https://api.line.me/v2/bot/insight/followers?date=${dateStr}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (!resp.ok) continue;
+      const data: any = await resp.json();
+      if (data?.status === 'ready' && typeof data.followers === 'number') {
+        return {
+          totalFollowers: data.followers,
+          targetedReaches: typeof data.targetedReaches === 'number' ? data.targetedReaches : null,
+          blocks: typeof data.blocks === 'number' ? data.blocks : null,
+        };
+      }
+    } catch {
+      // Try earlier date
+    }
+  }
+  return { totalFollowers: null, targetedReaches: null, blocks: null };
+}
+
+async function fetchLineWebhookEndpointInfo(token: string): Promise<{ endpoint: string; active: boolean }> {
+  try {
+    const resp = await fetch('https://api.line.me/v2/bot/channel/webhook/endpoint', {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (!resp.ok) return { endpoint: '', active: false };
+    const data: any = await resp.json();
+    return {
+      endpoint: typeof data?.endpoint === 'string' ? data.endpoint : '',
+      active: Boolean(data?.active)
+    };
+  } catch {
+    return { endpoint: '', active: false };
   }
 }
 
@@ -358,8 +418,23 @@ app.get('/api/line/contacts', async (req: Request, res: Response) => {
   const shouldRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
   const token = getActiveLineToken(req.query.token as string);
   let followersSupported = false;
+  let totalFollowers: number | null = null;
+  let targetedReaches: number | null = null;
+  let blocks: number | null = null;
+  let webhookEndpoint = '';
+  let webhookActive = false;
 
   if (shouldRefresh && token) {
+    const [insights, whInfo] = await Promise.all([
+      fetchLineFollowerInsights(token),
+      fetchLineWebhookEndpointInfo(token),
+    ]);
+    totalFollowers = insights.totalFollowers;
+    targetedReaches = insights.targetedReaches;
+    blocks = insights.blocks;
+    webhookEndpoint = whInfo.endpoint;
+    webhookActive = whInfo.active;
+
     try {
       const folResp = await fetch('https://api.line.me/v2/bot/followers/ids?limit=100', {
         headers: { Authorization: `Bearer ${token}` }
@@ -400,7 +475,25 @@ app.get('/api/line/contacts', async (req: Request, res: Response) => {
     }
   }
 
-  res.json({ success: true, contacts: lineContacts, followersSupported });
+  const reqHost = String(req.headers.host || '').toLowerCase();
+  const isWebhookPointingToApp = Boolean(
+    webhookActive &&
+    webhookEndpoint &&
+    webhookEndpoint.includes('/api/line/webhook') &&
+    (!reqHost || webhookEndpoint.toLowerCase().includes(reqHost) || !webhookEndpoint.includes('webhook.site'))
+  );
+
+  res.json({
+    success: true,
+    contacts: lineContacts,
+    followersSupported,
+    totalFollowers,
+    targetedReaches,
+    blocks,
+    webhookEndpoint,
+    webhookActive,
+    isWebhookPointingToApp
+  });
 });
 
 app.post('/api/line/contacts', async (req: Request, res: Response) => {
@@ -433,18 +526,82 @@ app.delete('/api/line/contacts/:userId', (req: Request, res: Response) => {
   res.json({ success: true });
 });
 
+// 1b-2. Update & Test LINE Webhook Endpoint directly via Messaging API
+app.post('/api/line/webhook-config', async (req: Request, res: Response) => {
+  try {
+    const { endpointUrl, token: customToken } = req.body || {};
+    const token = getActiveLineToken(customToken);
+    if (!token) {
+      res.status(400).json({ success: false, error: 'LINE Channel Access Token is missing' });
+      return;
+    }
+    const cleanUrl = typeof endpointUrl === 'string' ? endpointUrl.trim() : '';
+    if (!cleanUrl || !cleanUrl.startsWith('https://')) {
+      res.status(400).json({ success: false, error: 'Webhook URL ต้องขึ้นต้นด้วย https://' });
+      return;
+    }
+
+    const putResp = await fetch('https://api.line.me/v2/bot/channel/webhook/endpoint', {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({ endpoint: cleanUrl })
+    });
+
+    if (!putResp.ok) {
+      const errData: any = await putResp.json().catch(() => ({}));
+      res.status(putResp.status).json({
+        success: false,
+        error: errData?.message || 'ไม่สามารถบันทึก Webhook URL ใน LINE ได้',
+        details: errData
+      });
+      return;
+    }
+
+    // Test webhook delivery from LINE servers
+    const testResp = await fetch('https://api.line.me/v2/bot/channel/webhook/test', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`
+      },
+      body: JSON.stringify({ endpoint: cleanUrl })
+    });
+    const testData: any = await testResp.json().catch(() => ({}));
+
+    res.json({
+      success: Boolean(testData?.success),
+      endpoint: cleanUrl,
+      testResult: testData,
+      error: testData?.success
+        ? undefined
+        : `บันทึก URL แล้ว แต่ LINE ทดสอบยิง Webhook ไม่ผ่าน (${testData?.reason || testData?.detail || 'ปลายทางต้องตอบ HTTP 200 โดยไม่ติดหน้าล็อกอิน'})`
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message || 'Internal server error' });
+  }
+});
+
 // 1c. LINE Webhook (auto-captures User ID & display profile when tenant adds OA or texts their room)
+app.get('/api/line/webhook', (_req: Request, res: Response) => {
+  res.status(200).json({ ok: true, service: 'StayFlow LINE Webhook' });
+});
+
 app.post('/api/line/webhook', async (req: Request, res: Response) => {
   res.status(200).json({ ok: true });
   try {
     const events = Array.isArray(req.body?.events) ? req.body.events : [];
     const token = getActiveLineToken();
+    let anyCaptured = false;
 
     for (const ev of events) {
-      const userId = ev?.source?.userId;
+      const userId = ev?.source?.userId || ev?.source?.groupId || ev?.source?.roomId;
       if (!userId || typeof userId !== 'string') continue;
 
-      const profile = await fetchLineUserProfile(userId, token);
+      const isUser = userId.startsWith('U');
+      const profile = isUser ? await fetchLineUserProfile(userId, token) : null;
       let matchedRoom: string | undefined;
       let matchedTenantName: string | undefined;
       const msgText = ev?.type === 'message' && ev?.message?.type === 'text' ? String(ev.message.text || '').trim() : undefined;
@@ -462,14 +619,15 @@ app.post('/api/line/webhook', async (req: Request, res: Response) => {
 
       upsertLineContact({
         userId,
-        displayName: profile?.displayName,
+        displayName: profile?.displayName || (!isUser ? `กลุ่ม LINE (${userId.slice(0, 8)}...)` : undefined),
         pictureUrl: profile?.pictureUrl,
         roomNumber: matchedRoom,
         tenantName: matchedTenantName,
-        lastMessage: msgText || (ev?.type === 'follow' ? 'เพิ่มเพื่อนใหม่' : undefined)
+        lastMessage: msgText || (ev?.type === 'follow' ? 'เพิ่มเพื่อนใหม่' : ev?.type === 'join' ? 'เชิญเข้ากลุ่ม' : undefined)
       });
+      anyCaptured = true;
 
-      if (ev?.replyToken && (ev?.type === 'follow' || (msgText && /^(ลงทะเบียน|ห้อง|id|เช็ค|บิล)/i.test(msgText)))) {
+      if (ev?.replyToken && isUser && (ev?.type === 'follow' || (msgText && /^(ลงทะเบียน|ห้อง|id|เช็ค|บิล)/i.test(msgText)))) {
         const replyText = matchedRoom
           ? `✅ ลงทะเบียนรับบิลห้อง ${matchedRoom} เรียบร้อยแล้วครับ!\n👤 ชื่อ LINE: ${profile?.displayName || '-'}\nรหัสผู้รับ: ${userId}`
           : `👋 สวัสดีครับ คุณ${profile?.displayName || ''}\nระบบบันทึกรายชื่อของคุณเรียบร้อยแล้ว (พิมพ์เลขห้องพักของท่าน เช่น "101" หรือ "Dev" เพื่อให้ระบบผูกห้องรับใบแจ้งหนี้อัตโนมัติ)`;
@@ -482,6 +640,15 @@ app.post('/api/line/webhook', async (req: Request, res: Response) => {
           })
         }).catch(() => {});
       }
+    }
+
+    if (anyCaptured) {
+      stateVersion += 1;
+      broadcastServerSync({
+        version: stateVersion,
+        updatedAt: Date.now(),
+        reason: 'line_contact_added'
+      });
     }
   } catch (err) {
     console.warn('LINE webhook processing error:', err);

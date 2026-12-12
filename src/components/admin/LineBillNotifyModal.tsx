@@ -16,16 +16,19 @@ import {
   getLineShareText, 
   fetchLineBotInfo,
   syncLineContacts,
+  updateLineWebhookEndpoint,
   getStoredLineContacts,
   saveLineContact,
   deleteLineContact,
   LineContact,
+  LineContactsSyncResult,
   getStoredLineToken,
   getLineContactUri,
   DEFAULT_LINE_BOT_BASIC_ID,
   DEFAULT_LINE_BOT_NAME,
   getBillDueStatus
 } from '../../lib/lineService';
+import { subscribeToServerSync } from '../../lib/serverSync';
 
 interface LineBillNotifyModalProps {
   isOpen: boolean;
@@ -75,6 +78,19 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
   const [contactSearch, setContactSearch] = useState('');
   const [copiedWebhook, setCopiedWebhook] = useState(false);
   const [copiedBotLink, setCopiedBotLink] = useState(false);
+  const [contactSyncMeta, setContactSyncMeta] = useState<Omit<LineContactsSyncResult, 'contacts'>>({
+    followersSupported: false,
+    totalFollowers: null,
+    targetedReaches: null,
+    blocks: null,
+    webhookEndpoint: '',
+    webhookActive: false,
+    isWebhookPointingToApp: false
+  });
+  const [showWebhookConfig, setShowWebhookConfig] = useState(false);
+  const [webhookInput, setWebhookInput] = useState('');
+  const [isUpdatingWebhook, setIsUpdatingWebhook] = useState(false);
+  const [webhookConfigMsg, setWebhookConfigMsg] = useState<{ success: boolean; text: string } | null>(null);
 
   // Generate PromptPay QR Code data URL for instant scanning & saving
   useEffect(() => {
@@ -258,8 +274,15 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
         fetchLineBotInfo().then((res) => {
           if (res.success && res.bot) setBotInfo(res.bot);
         }),
-        syncLineContacts(true).then(({ contacts }) => {
+        syncLineContacts(true).then((syncRes) => {
+          const { contacts, ...meta } = syncRes;
+          setContactSyncMeta(meta);
           setLineContacts(contacts);
+          if (meta.webhookEndpoint && meta.webhookEndpoint.includes('/api/line/webhook')) {
+            setWebhookInput(meta.webhookEndpoint);
+          } else if (typeof window !== 'undefined' && !window.location.origin.includes('ais-dev-')) {
+            setWebhookInput(`${window.location.origin}/api/line/webhook`);
+          }
           const roomMatch = contacts.find(
             c => c.roomNumber && c.roomNumber.toLowerCase() === bill.roomNumber.toLowerCase()
           );
@@ -281,20 +304,65 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
     }
   }, [isOpen, bill?.id, bill?.roomNumber, property.lineNotifyTargetId]);
 
+  // Auto-refresh LINE contacts immediately if webhook receives a new friend/message while modal is open
+  useEffect(() => {
+    if (!isOpen) return;
+    return subscribeToServerSync((evt) => {
+      if (evt.reason === 'line_contact_added') {
+        syncLineContacts(true).then((syncRes) => {
+          const { contacts, ...meta } = syncRes;
+          setContactSyncMeta(meta);
+          setLineContacts(contacts);
+        });
+      }
+    });
+  }, [isOpen]);
+
   if (!isOpen || !bill) return null;
 
   const dueStatus = getBillDueStatus(bill);
   const shareText = getLineShareText(bill, property, customNote);
   const webhookUrl = typeof window !== 'undefined' ? `${window.location.origin}/api/line/webhook` : '';
   const botInviteUrl = getLineContactUri(property.lineId || DEFAULT_LINE_BOT_BASIC_ID);
+  const isPreviewHost = typeof window !== 'undefined' && (window.location.hostname.includes('ais-dev-') || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+  const missingFollowersCount =
+    contactSyncMeta.totalFollowers !== null && contactSyncMeta.totalFollowers > lineContacts.length
+      ? contactSyncMeta.totalFollowers - lineContacts.length
+      : 0;
 
   const handleRefreshContacts = async () => {
     setIsSyncingContacts(true);
     try {
-      const { contacts } = await syncLineContacts(true);
+      const syncRes = await syncLineContacts(true);
+      const { contacts, ...meta } = syncRes;
+      setContactSyncMeta(meta);
       setLineContacts(contacts);
     } finally {
       setIsSyncingContacts(false);
+    }
+  };
+
+  const handleSaveWebhookUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!webhookInput.trim()) return;
+    setIsUpdatingWebhook(true);
+    setWebhookConfigMsg(null);
+    try {
+      const res = await updateLineWebhookEndpoint(webhookInput.trim(), getStoredLineToken());
+      if (res.success) {
+        setWebhookConfigMsg({
+          success: true,
+          text: `เชื่อมต่อ Webhook "${res.endpoint}" สำเร็จแล้ว! เมื่อผู้เช่าแอดหรือทักบอท รายชื่อจะเข้าทันที`
+        });
+        await handleRefreshContacts();
+      } else {
+        setWebhookConfigMsg({
+          success: false,
+          text: res.error || 'ไม่สามารถตั้งค่า Webhook ได้'
+        });
+      }
+    } finally {
+      setIsUpdatingWebhook(false);
     }
   };
 
@@ -1198,6 +1266,98 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                             </div>
                           )}
 
+                          {/* Missing Followers & Webhook Diagnostic Card */}
+                          {(missingFollowersCount > 0 || (!contactSyncMeta.followersSupported && !contactSyncMeta.isWebhookPointingToApp)) && (
+                            <div className="bg-amber-50/90 border border-amber-200 rounded-xl p-3 space-y-2 text-[11px]">
+                              <div className="flex items-start gap-2">
+                                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                                <div className="space-y-1 text-amber-950 min-w-0 flex-1">
+                                  <div className="font-bold">
+                                    {missingFollowersCount > 0
+                                      ? `LINE OA มีเพื่อนทั้งหมด ${contactSyncMeta.totalFollowers} คน (แสดงในรายการแล้ว ${lineContacts.length} คน — ยังไม่ขึ้นอีก ${missingFollowersCount} คน)`
+                                      : 'ทำไมคนที่เพิ่งแอด LINE ยังไม่ขึ้นอัตโนมัติ?'}
+                                  </div>
+                                  <p className="text-amber-800 leading-relaxed">
+                                    1. บัญชี LINE OA ทั่วไป (ยังไม่ Verified) จะไม่เปิด API ดึงรายชื่อเพื่อนย้อนหลัง — ระบบจะได้ User ID เมื่อ <strong>Webhook</strong> ส่งข้อมูลเข้ามาตอนแอด/ทักเท่านั้น
+                                    <br />
+                                    2. Webhook ปัจจุบันใน LINE ชี้ไปที่:{' '}
+                                    <span className="font-mono bg-amber-100/80 px-1 py-0.5 rounded text-[10px] break-all">
+                                      {contactSyncMeta.webhookEndpoint || 'ยังไม่ได้ตั้งค่า'}
+                                    </span>
+                                    {isPreviewHost && (
+                                      <span className="block text-[10px] text-amber-700 mt-0.5">
+                                        * ลิงก์ Preview ของเครื่องนี้ติดหน้าล็อกอิน Google จึงรับ Webhook ตรงจาก LINE ไม่ได้ (ต้อง Deploy บนโดเมนสาธารณะเช่น Vercel แล้วตั้ง Webhook เป็น /api/line/webhook)
+                                      </span>
+                                    )}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                <a
+                                  href="https://chat.line.biz/"
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={() => {
+                                    void handleCopyBillCardImage();
+                                  }}
+                                  className="px-2.5 py-1.5 bg-[#06C755] hover:bg-[#05b34c] text-white font-bold rounded-lg text-[11px] inline-flex items-center gap-1 shadow-xs transition-colors"
+                                >
+                                  <ImageIcon className="w-3 h-3" />
+                                  <span>คัดลอกการ์ด+QR & เปิดแชท LINE OA ส่งเลย</span>
+                                  <ExternalLink className="w-3 h-3" />
+                                </a>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setShowAddContactForm(true);
+                                    setAddContactError('');
+                                  }}
+                                  className="px-2.5 py-1.5 bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 font-bold rounded-lg text-[11px] cursor-pointer transition-colors"
+                                >
+                                  + กรอก User ID เพิ่มเอง
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setShowWebhookConfig(prev => !prev)}
+                                  className="px-2.5 py-1.5 bg-white hover:bg-slate-100 border border-slate-200 text-slate-700 font-semibold rounded-lg text-[11px] cursor-pointer transition-colors"
+                                >
+                                  {showWebhookConfig ? 'ซ่อนตั้งค่า Webhook' : 'ตั้งค่า Webhook URL'}
+                                </button>
+                              </div>
+
+                              {showWebhookConfig && (
+                                <form onSubmit={handleSaveWebhookUrl} className="bg-white border border-amber-200 rounded-lg p-2.5 space-y-2 mt-1">
+                                  <label className="text-[11px] font-bold text-slate-700 block">
+                                    ใส่ URL ของเว็บที่เปิดสาธารณะ (เช่น https://your-app.vercel.app/api/line/webhook):
+                                  </label>
+                                  <div className="flex gap-1.5">
+                                    <input
+                                      type="url"
+                                      value={webhookInput}
+                                      onChange={(e) => setWebhookInput(e.target.value)}
+                                      placeholder="https://your-domain.vercel.app/api/line/webhook"
+                                      className="flex-1 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-slate-900 focus:outline-none focus:border-emerald-500"
+                                    />
+                                    <button
+                                      type="submit"
+                                      disabled={isUpdatingWebhook || !webhookInput.trim()}
+                                      className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0"
+                                    >
+                                      {isUpdatingWebhook && <Loader2 className="w-3 h-3 animate-spin" />}
+                                      <span>บันทึก & ทดสอบ</span>
+                                    </button>
+                                  </div>
+                                  {webhookConfigMsg && (
+                                    <p className={`text-[11px] font-medium ${webhookConfigMsg.success ? 'text-emerald-700' : 'text-rose-600'}`}>
+                                      {webhookConfigMsg.text}
+                                    </p>
+                                  )}
+                                </form>
+                              )}
+                            </div>
+                          )}
+
                           {/* Selected Recipient Summary Banner */}
                           {selectedContacts.length > 0 && (
                             <div className="bg-white border border-emerald-200 rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-xs">
@@ -1296,7 +1456,9 @@ export const LineBillNotifyModal: React.FC<LineBillNotifyModalProps> = ({
                           {/* Quick Invite & Webhook Helper */}
                           <div className="pt-1.5 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500">
                             <span className="truncate">
-                              💡 ให้ผู้เช่าทักแชทบอท {DEFAULT_LINE_BOT_BASIC_ID} ชื่อและรูปจะขึ้นในลิสต์อัตโนมัติ
+                              {contactSyncMeta.isWebhookPointingToApp
+                                ? `✅ Webhook เชื่อมต่อแล้ว • ทักบอท ${DEFAULT_LINE_BOT_BASIC_ID} ชื่อจะขึ้นอัตโนมัติ`
+                                : `💡 เมื่อตั้ง Webhook สาธารณะแล้ว ทักบอท ${DEFAULT_LINE_BOT_BASIC_ID} ชื่อจะขึ้นอัตโนมัติ`}
                             </span>
                             <div className="flex items-center gap-1.5 shrink-0">
                               <button

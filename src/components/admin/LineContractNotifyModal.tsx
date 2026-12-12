@@ -2,8 +2,8 @@ import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Send, MessageCircle, Copy, Check, ExternalLink, 
-  AlertCircle, AlertTriangle, CheckCircle2, Clock, Sparkles, Building2, 
-  User, CreditCard, ChevronRight, X, Loader2, Share2, Info, FileText, Scale
+  AlertCircle, AlertTriangle, CheckCircle2,
+  X, Loader2, Share2, Info, FileText, Scale
 } from 'lucide-react';
 import { LeaseContract, PropertyProfile } from '../../types';
 import { formatCurrency, formatDateThai } from '../../utils/formatters';

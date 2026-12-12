@@ -223,10 +223,21 @@ function mergeContacts(primary: LineContact[], secondary: LineContact[]): LineCo
   return Array.from(map.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
+export interface LineContactsSyncResult {
+  contacts: LineContact[];
+  followersSupported: boolean;
+  totalFollowers: number | null;
+  targetedReaches: number | null;
+  blocks: number | null;
+  webhookEndpoint: string;
+  webhookActive: boolean;
+  isWebhookPointingToApp: boolean;
+}
+
 export async function syncLineContacts(
   refresh: boolean = false,
   customToken?: string
-): Promise<{ contacts: LineContact[]; followersSupported: boolean }> {
+): Promise<LineContactsSyncResult> {
   const local = getStoredLineContacts();
   try {
     const token = customToken || getStoredLineToken();
@@ -234,19 +245,71 @@ export async function syncLineContacts(
       ? `?refresh=1&token=${encodeURIComponent(token)}`
       : '';
     const res = await fetch(`/api/line/contacts${qs}`);
-    const result = await parseSafeResponse<{ contacts?: LineContact[]; followersSupported?: boolean }>(res);
+    const result = await parseSafeResponse<{
+      contacts?: LineContact[];
+      followersSupported?: boolean;
+      totalFollowers?: number | null;
+      targetedReaches?: number | null;
+      blocks?: number | null;
+      webhookEndpoint?: string;
+      webhookActive?: boolean;
+      isWebhookPointingToApp?: boolean;
+    }>(res);
     if (result.success && Array.isArray(result.data?.contacts)) {
       const merged = mergeContacts(result.data.contacts, local);
       saveStoredLineContacts(merged);
       return {
         contacts: merged,
-        followersSupported: Boolean(result.data?.followersSupported)
+        followersSupported: Boolean(result.data?.followersSupported),
+        totalFollowers: typeof result.data?.totalFollowers === 'number' ? result.data.totalFollowers : null,
+        targetedReaches: typeof result.data?.targetedReaches === 'number' ? result.data.targetedReaches : null,
+        blocks: typeof result.data?.blocks === 'number' ? result.data.blocks : null,
+        webhookEndpoint: result.data?.webhookEndpoint || '',
+        webhookActive: Boolean(result.data?.webhookActive),
+        isWebhookPointingToApp: Boolean(result.data?.isWebhookPointingToApp)
       };
     }
   } catch {
     // Ignore
   }
-  return { contacts: local, followersSupported: false };
+  return {
+    contacts: local,
+    followersSupported: false,
+    totalFollowers: null,
+    targetedReaches: null,
+    blocks: null,
+    webhookEndpoint: '',
+    webhookActive: false,
+    isWebhookPointingToApp: false
+  };
+}
+
+export async function updateLineWebhookEndpoint(
+  endpointUrl: string,
+  customToken?: string
+): Promise<{ success: boolean; endpoint?: string; error?: string; testResult?: any }> {
+  try {
+    const token = customToken || getStoredLineToken();
+    const res = await fetch('/api/line/webhook-config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ endpointUrl: endpointUrl.trim(), token })
+    });
+    const result = await parseSafeResponse<{ endpoint?: string; testResult?: any }>(
+      res,
+      'ตั้งค่า Webhook ไม่สำเร็จ'
+    );
+    if (!result.success) {
+      return { success: false, error: result.error };
+    }
+    return {
+      success: true,
+      endpoint: result.data?.endpoint || endpointUrl.trim(),
+      testResult: result.data?.testResult
+    };
+  } catch (err: any) {
+    return { success: false, error: err.message || 'ไม่สามารถติดต่อเซิร์ฟเวอร์ LINE ได้' };
+  }
 }
 
 export async function fetchLineContacts(): Promise<LineContact[]> {
