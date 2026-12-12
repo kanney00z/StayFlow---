@@ -20,6 +20,7 @@ interface BookingTenantListProps {
   onCheckOutTenant: (tenantId: string, roomId: string) => void;
   onUpdateBookingStatus: (bookingId: string, status: 'paid' | 'pending' | 'cancelled') => void;
   onUpdateBookingAmount?: (bookingId: string, newTotalAmount: number, paymentMethod?: Booking['paymentMethod']) => void;
+  onUpdateRoomMonthlyRate?: (roomId: string, newRate: number) => void;
   onExtendBooking?: (bookingId: string, addUnits: number, options?: { addedAmount?: number; paymentStatus?: 'paid' | 'pending' }) => void;
   onExtendTenant?: (tenantId: string, addMonths: number, options?: { addedAmount?: number; paymentStatus?: 'paid' | 'pending' }) => void;
   onDeleteBooking: (bookingId: string) => void;
@@ -39,6 +40,7 @@ export const BookingTenantList: React.FC<BookingTenantListProps> = ({
   onCheckOutTenant,
   onUpdateBookingStatus,
   onUpdateBookingAmount,
+  onUpdateRoomMonthlyRate,
   onExtendBooking,
   onExtendTenant,
   onDeleteBooking,
@@ -73,6 +75,10 @@ export const BookingTenantList: React.FC<BookingTenantListProps> = ({
   const [editingAmountBookingId, setEditingAmountBookingId] = useState<string | null>(null);
   const [editingAmountValue, setEditingAmountValue] = useState<string>('');
   const [editingPaymentMethod, setEditingPaymentMethod] = useState<Booking['paymentMethod']>('promptpay');
+
+  // Inline tenant monthly rent edit state
+  const [editingTenantRentId, setEditingTenantRentId] = useState<string | null>(null);
+  const [editingTenantRentValue, setEditingTenantRentValue] = useState<string>('');
 
   // New Booking / Check-in form state
   const [formData, setFormData] = useState({
@@ -605,9 +611,78 @@ export const BookingTenantList: React.FC<BookingTenantListProps> = ({
                   <span>โทรศัพท์:</span>
                   <span className="font-mono text-slate-900">{t.phone}</span>
                 </div>
-                <div className="flex justify-between text-slate-600">
+                <div className="flex justify-between items-center text-slate-600">
                   <span>ค่าเช่ารายเดือน:</span>
-                  <span className="font-mono font-bold text-slate-900">{formatCurrency(t.monthlyRent)}</span>
+                  {editingTenantRentId === t.id ? (
+                    <div className="flex items-center gap-1">
+                      <span className="text-slate-500 font-mono text-xs">฿</span>
+                      <input
+                        type="number"
+                        min={0}
+                        autoFocus
+                        onFocus={(e) => e.target.select()}
+                        value={editingTenantRentValue}
+                        onChange={(e) => setEditingTenantRentValue(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && onUpdateRoomMonthlyRate) {
+                            const matchedRoom = rooms.find(r => r.id === t.roomId || r.number === t.roomNumber);
+                            const num = Math.max(0, Number(editingTenantRentValue) || 0);
+                            if (matchedRoom) {
+                              onUpdateRoomMonthlyRate(matchedRoom.id, num);
+                              setExtendSuccessBanner(`อัปเดตค่าเช่าห้อง ${t.roomNumber} (${t.name}) เป็น ${formatCurrency(num)} เรียบร้อยแล้ว`);
+                              setTimeout(() => setExtendSuccessBanner(null), 4000);
+                            }
+                            setEditingTenantRentId(null);
+                          } else if (e.key === 'Escape') {
+                            setEditingTenantRentId(null);
+                          }
+                        }}
+                        className="w-20 bg-white border border-indigo-400 rounded-lg px-2 py-0.5 text-right font-mono font-bold text-slate-900 text-xs outline-none focus:ring-2 focus:ring-indigo-200"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (onUpdateRoomMonthlyRate) {
+                            const matchedRoom = rooms.find(r => r.id === t.roomId || r.number === t.roomNumber);
+                            const num = Math.max(0, Number(editingTenantRentValue) || 0);
+                            if (matchedRoom) {
+                              onUpdateRoomMonthlyRate(matchedRoom.id, num);
+                              setExtendSuccessBanner(`อัปเดตค่าเช่าห้อง ${t.roomNumber} (${t.name}) เป็น ${formatCurrency(num)} เรียบร้อยแล้ว`);
+                              setTimeout(() => setExtendSuccessBanner(null), 4000);
+                            }
+                          }
+                          setEditingTenantRentId(null);
+                        }}
+                        className="p-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-md cursor-pointer"
+                        title="บันทึกค่าเช่า"
+                      >
+                        <Check className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingTenantRentId(null)}
+                        className="p-1 bg-slate-200 hover:bg-slate-300 text-slate-600 rounded-md cursor-pointer"
+                        title="ยกเลิก"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ) : onUpdateRoomMonthlyRate ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingTenantRentId(t.id);
+                        setEditingTenantRentValue(String(t.monthlyRent ?? 0));
+                      }}
+                      className="group inline-flex items-center gap-1 font-mono font-bold text-slate-900 hover:text-indigo-700 cursor-pointer transition-colors"
+                      title="คลิกเพื่อแก้ไขค่าเช่ารายเดือน"
+                    >
+                      <span>{formatCurrency(t.monthlyRent)}</span>
+                      <Pencil className="w-3 h-3 text-slate-400 group-hover:text-indigo-600 transition-colors" />
+                    </button>
+                  ) : (
+                    <span className="font-mono font-bold text-slate-900">{formatCurrency(t.monthlyRent)}</span>
+                  )}
                 </div>
                 <div className="flex justify-between text-slate-600">
                   <span>เงินประกันห้อง:</span>

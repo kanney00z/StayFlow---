@@ -33,6 +33,7 @@ interface UtilityCalculatorProps {
       currElecMeterImage?: string | null;
     }
   ) => void;
+  onUpdateRoomRate?: (roomId: string, newRate: number, rentalType: 'monthly' | 'daily') => void;
   onGenerateBill: (bill: UtilityBill) => void;
   onDeleteBill?: (billId: string) => void;
   onOpenInvoiceModal: (bill: UtilityBill) => void;
@@ -52,6 +53,7 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
   utilityConfig,
   onUpdateUtilityConfig,
   onUpdateRoomMeters,
+  onUpdateRoomRate,
   onGenerateBill,
   onDeleteBill,
   onOpenInvoiceModal,
@@ -72,11 +74,36 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
   const [photoLightboxRoomId, setPhotoLightboxRoomId] = useState<string | null>(null);
   const [photoLightboxBillId, setPhotoLightboxBillId] = useState<string | null>(null);
   const [uploadingElecPhotoKey, setUploadingElecPhotoKey] = useState<string | null>(null);
+  const [editingRentRoomId, setEditingRentRoomId] = useState<string | null>(null);
+  const [editingRentInput, setEditingRentInput] = useState<string>('');
 
   const photoLightboxBill = useMemo(
     () => (photoLightboxBillId ? existingBills.find((b) => b.id === photoLightboxBillId) || null : null),
     [existingBills, photoLightboxBillId]
   );
+
+  // Resolve room rent amount (supports inline override / synced room & active tenant)
+  const resolveRoomRent = (room: Room, occupant: ReturnType<typeof getRoomOccupant>): number => {
+    if (!occupant && room.status !== 'occupied') return 0;
+    if (occupant?.rentalType === 'daily') return room.dailyRate || 0;
+    const activeTenant = tenants.find(
+      (t) => t.status !== 'checked_out' && (t.roomId === room.id || t.roomNumber === room.number)
+    );
+    if (typeof room.monthlyRate === 'number' && room.monthlyRate >= 0) {
+      return room.monthlyRate;
+    }
+    return activeTenant?.monthlyRent || 0;
+  };
+
+  const handleSaveInlineRent = (room: Room, rentalType: 'monthly' | 'daily') => {
+    const parsed = parseFloat(editingRentInput);
+    if (!isNaN(parsed) && parsed >= 0 && onUpdateRoomRate) {
+      onUpdateRoomRate(room.id, parsed, rentalType);
+      setSavedSuccessMsg(`อัปเดตราคาห้อง ${room.number} เป็น ${formatCurrency(parsed)} เรียบร้อยแล้ว`);
+      setTimeout(() => setSavedSuccessMsg(null), 3000);
+    }
+    setEditingRentRoomId(null);
+  };
 
   // All bills history tab state
   const [historyRoomFilter, setHistoryRoomFilter] = useState<string>('all');
@@ -472,7 +499,7 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
     const elecUnits = Math.max(0, draft.currElec - draft.prevElec);
     const waterAmount = waterUnits * utilityConfig.waterRatePerUnit;
     const elecAmount = elecUnits * utilityConfig.elecRatePerUnit;
-    const roomRent = occupant?.rentalType === 'daily' ? (room.dailyRate || 0) : room.monthlyRate;
+    const roomRent = resolveRoomRent(room, occupant);
     const commonFee = utilityConfig.commonFeeMonthly;
     const internetFee = utilityConfig.internetFeeMonthly;
     const trashFee = utilityConfig.trashFeeMonthly;
@@ -572,7 +599,7 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
       const elecUnits = Math.max(0, draft.currElec - draft.prevElec);
       const waterAmount = waterUnits * utilityConfig.waterRatePerUnit;
       const elecAmount = elecUnits * utilityConfig.elecRatePerUnit;
-      const roomRent = occupant?.rentalType === 'daily' ? (r.dailyRate || 0) : r.monthlyRate;
+      const roomRent = resolveRoomRent(r, occupant);
       const subtotal = roomRent + waterAmount + elecAmount + utilityConfig.commonFeeMonthly + utilityConfig.trashFeeMonthly;
       
       const billNumber = `INV-${selectedMonth.replace('-', '')}-${r.number}`;
@@ -874,20 +901,21 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
 
                     const occupant = getRoomOccupant(room, tenants, bookings);
                     const isRoomOccupied = room.status === 'occupied' || Boolean(occupant);
-                    const rentAmount = isRoomOccupied ? (occupant?.rentalType === 'daily' ? (room.dailyRate || 0) : room.monthlyRate) : 0;
+                    const rentAmount = isRoomOccupied ? resolveRoomRent(room, occupant) : 0;
                     const commonCost = isRoomOccupied ? (utilityConfig.commonFeeMonthly + utilityConfig.trashFeeMonthly) : 0;
                     const totalRoomBill = isRoomOccupied ? (rentAmount + commonCost + waterCost + elecCost) : (waterCost + elecCost);
 
                     // Existing bill status if already generated (always compare against latest bill for this room & month)
                     const existingBill = findLatestBillForRoomMonth(existingBills, room, selectedMonth);
 
-                    // Check if meter reading in draft differs from what was saved in the existing bill
+                    // Check if meter reading or room rent in draft differs from what was saved in the existing bill
                     const isMeterModifiedFromBill = existingBill ? (
                       draft.currWater !== existingBill.currWaterMeter ||
                       draft.currElec !== existingBill.currElecMeter ||
                       draft.prevWater !== existingBill.prevWaterMeter ||
                       draft.prevElec !== existingBill.prevElecMeter
                     ) : false;
+                    const isRentModifiedFromBill = existingBill ? existingBill.roomRentAmount !== rentAmount : false;
 
                     // Room bills count for electricity tracking
                     const roomBillsCount = existingBills.filter(
@@ -1113,8 +1141,66 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
 
                         {/* Rent + Common */}
                         <td className="py-3 px-3 text-right">
-                          <div className="font-mono font-semibold text-slate-800">{formatCurrency(rentAmount)}</div>
-                          <div className="text-[11px] text-slate-500">ส่วนกลาง +{commonCost}฿</div>
+                          {editingRentRoomId === room.id && isRoomOccupied ? (
+                            <div className="inline-flex flex-col items-end gap-1">
+                              <div className="flex items-center gap-1">
+                                <span className="text-[11px] text-slate-400 font-mono">฿</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  autoFocus
+                                  onFocus={(e) => e.target.select()}
+                                  value={editingRentInput}
+                                  onChange={(e) => setEditingRentInput(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      handleSaveInlineRent(room, occupant?.rentalType === 'daily' ? 'daily' : 'monthly');
+                                    } else if (e.key === 'Escape') {
+                                      setEditingRentRoomId(null);
+                                    }
+                                  }}
+                                  className="w-20 bg-white border border-indigo-400 rounded-lg px-1.5 py-0.5 text-right font-mono font-bold text-slate-900 text-xs outline-none focus:ring-2 focus:ring-indigo-200"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveInlineRent(room, occupant?.rentalType === 'daily' ? 'daily' : 'monthly')}
+                                  className="p-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-md cursor-pointer"
+                                  title="บันทึกราคาค่าเช่า"
+                                >
+                                  <Check className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingRentRoomId(null)}
+                                  className="p-1 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-md cursor-pointer"
+                                  title="ยกเลิก"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                              <div className="text-[11px] text-slate-500">ส่วนกลาง +{commonCost}฿</div>
+                            </div>
+                          ) : (
+                            <div>
+                              {isRoomOccupied && onUpdateRoomRate ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingRentRoomId(room.id);
+                                    setEditingRentInput(String(rentAmount));
+                                  }}
+                                  className="group inline-flex items-center gap-1 font-mono font-semibold text-slate-800 hover:text-indigo-700 cursor-pointer transition-colors"
+                                  title="คลิกเพื่อแก้ไขราคาค่าเช่าห้องนี้"
+                                >
+                                  <span>{formatCurrency(rentAmount)}</span>
+                                  <Edit3 className="w-3 h-3 text-slate-400 group-hover:text-indigo-600 transition-colors" />
+                                </button>
+                              ) : (
+                                <div className="font-mono font-semibold text-slate-800">{formatCurrency(rentAmount)}</div>
+                              )}
+                              <div className="text-[11px] text-slate-500">ส่วนกลาง +{commonCost}฿</div>
+                            </div>
+                          )}
                         </td>
 
                         {/* Total Bill Amount */}
@@ -1131,9 +1217,12 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
                               }`}>
                                 {existingBill.paymentStatus === 'paid' ? 'ชำระแล้ว' : 'ออกบิลแล้ว'}
                               </span>
-                              {isMeterModifiedFromBill && (
-                                <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-700 border border-rose-200" title="มิเตอร์เปลี่ยนจากบิลเดิม">
-                                  มิเตอร์เปลี่ยน
+                              {(isMeterModifiedFromBill || isRentModifiedFromBill) && (
+                                <span
+                                  className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-700 border border-rose-200"
+                                  title={isRentModifiedFromBill ? 'ราคาห้องเปลี่ยนจากบิลเดิม' : 'มิเตอร์เปลี่ยนจากบิลเดิม'}
+                                >
+                                  {isRentModifiedFromBill && !isMeterModifiedFromBill ? 'ราคาเปลี่ยน' : 'ข้อมูลเปลี่ยน'}
                                 </span>
                               )}
                             </div>
@@ -1189,12 +1278,12 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
 
                             {existingBill ? (
                               <div className="flex items-center gap-1.5 shrink-0">
-                                {isMeterModifiedFromBill ? (
+                                {(isMeterModifiedFromBill || isRentModifiedFromBill) ? (
                                   <button
                                     type="button"
                                     onClick={() => handleCreateBill(room)}
                                     className="flex items-center gap-1 px-2.5 py-1.5 bg-amber-500 hover:bg-amber-600 text-white font-bold rounded-lg text-xs shadow-xs transition-all cursor-pointer whitespace-nowrap shrink-0"
-                                    title="มิเตอร์มีการเปลี่ยนแปลง! กดเพื่อคำนวณและส่งบิลฉบับแก้ไขใหม่"
+                                    title="ข้อมูลค่าเช่า/มิเตอร์มีการเปลี่ยนแปลง! กดเพื่อคำนวณและออกบิลฉบับแก้ไขใหม่"
                                   >
                                     <Sparkles className="w-3.5 h-3.5 text-amber-100" />
                                     <span className="whitespace-nowrap">ออกบิลใหม่</span>

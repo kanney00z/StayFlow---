@@ -137,6 +137,7 @@ export default function App() {
   // Authoritative sync tracking refs (prevents stale closures, clock-skew, & echo loops)
   const lastLocalSaveTimestamp = useRef<number>(0);
   const lastServerVersionRef = useRef<number>(0);
+  const pendingCloudWritesRef = useRef<number>(0);
   const isHydratedRef = useRef<boolean>(false);
   const selectedBillIdRef = useRef<string | null>(null);
   const latestStateRef = useRef({
@@ -259,6 +260,17 @@ export default function App() {
     });
     if (res.success && typeof res.version === 'number') {
       lastServerVersionRef.current = Math.max(lastServerVersionRef.current, res.version);
+    }
+  };
+
+  // Track in-flight cloud upserts so background realtime/focus refreshes don't overwrite unsaved edits
+  const trackCloudWrite = async (work: () => Promise<any>) => {
+    pendingCloudWritesRef.current += 1;
+    try {
+      await work();
+      lastLocalSaveTimestamp.current = Date.now();
+    } finally {
+      pendingCloudWritesRef.current = Math.max(0, pendingCloudWritesRef.current - 1);
     }
   };
 
@@ -433,12 +445,18 @@ export default function App() {
       pullLatestFromServer();
       if (
         isSupabaseConfigured() &&
+        pendingCloudWritesRef.current === 0 &&
         now - lastLocalSaveTimestamp.current > 3000 &&
         now - lastCloudFocusSyncAt > 20000
       ) {
         lastCloudFocusSyncAt = now;
         fetchAllFromSupabase().then((cloudData) => {
-          if (cloudData && isMounted && Date.now() - lastLocalSaveTimestamp.current > 3000) {
+          if (
+            cloudData &&
+            isMounted &&
+            pendingCloudWritesRef.current === 0 &&
+            Date.now() - lastLocalSaveTimestamp.current > 3000
+          ) {
             applyRemoteState(cloudData, { preserveMissingMedia: true });
           }
         }).catch(() => {});
@@ -466,12 +484,12 @@ export default function App() {
 
     let cloudRefreshTimer: ReturnType<typeof setTimeout> | null = null;
     const scheduleCloudRefresh = () => {
-      if (Date.now() - lastLocalSaveTimestamp.current < 3000) return;
+      if (pendingCloudWritesRef.current > 0 || Date.now() - lastLocalSaveTimestamp.current < 3000) return;
       if (cloudRefreshTimer) clearTimeout(cloudRefreshTimer);
       cloudRefreshTimer = setTimeout(() => {
-        if (Date.now() - lastLocalSaveTimestamp.current < 3000) return;
+        if (pendingCloudWritesRef.current > 0 || Date.now() - lastLocalSaveTimestamp.current < 3000) return;
         fetchAllFromSupabase({ force: true }).then((cloudData) => {
-          if (cloudData) {
+          if (cloudData && pendingCloudWritesRef.current === 0) {
             applyRemoteState(cloudData, { preserveMissingMedia: true });
           }
         }).catch(() => {});
@@ -664,8 +682,145 @@ export default function App() {
     if (changedRoom) saveRoomsToCloud([changedRoom]);
   };
 
+  // Sync unpaid bills when room rent rate changes (leaves paid historical bills untouched)
+  const syncUnpaidBillsForRoomRent = (
+    billsList: UtilityBill[],
+    room: Room,
+    newRentAmount: number
+  ): { updatedBills: UtilityBill[]; changedBills: UtilityBill[] } => {
+    const changedBills: UtilityBill[] = [];
+    const updatedBills = billsList.map((b) => {
+      const matchesRoom = b.roomId === room.id || b.roomNumber === room.number;
+      if (!matchesRoom || b.paymentStatus === 'paid') return b;
+      if (b.roomRentAmount === newRentAmount) return b;
+
+      const subtotal =
+        newRentAmount +
+        (b.waterAmount || 0) +
+        (b.elecAmount || 0) +
+        (b.commonFee || 0) +
+        (b.internetFee || 0) +
+        (b.parkingFee || 0) +
+        (b.trashFee || 0) +
+        (b.otherFees || 0);
+      const grandTotal = Math.max(0, subtotal - (b.discount || 0));
+      const paidAmount = b.paidAmount || 0;
+      const nextBill: UtilityBill = {
+        ...b,
+        roomRentAmount: newRentAmount,
+        subtotal,
+        grandTotal,
+        remainingBalance: Math.max(0, grandTotal - paidAmount),
+      };
+      changedBills.push(nextBill);
+      return nextBill;
+    });
+    return { updatedBills, changedBills };
+  };
+
+  // Sync active monthly tenants, active monthly bookings, and unpaid bills when a room's monthly rate updates
+  const applySyncedRoomRateUpdate = (
+    roomId: string,
+    newRate: number,
+    rentalType: 'monthly' | 'daily',
+    explicitRoom?: Room
+  ) => {
+    const safeRate = Math.max(0, Number(newRate) || 0);
+    const curr = latestStateRef.current;
+    const baseRoom = explicitRoom || curr.rooms.find(r => r.id === roomId);
+    if (!baseRoom) return;
+
+    const updatedRooms = curr.rooms.map(r => {
+      if (r.id !== roomId) return r;
+      const source = explicitRoom ? explicitRoom : r;
+      return rentalType === 'daily'
+        ? { ...source, dailyRate: safeRate }
+        : { ...source, monthlyRate: safeRate };
+    });
+    const changedRoom = updatedRooms.find(r => r.id === roomId);
+
+    let updatedTenants = curr.tenants;
+    const changedTenants: Tenant[] = [];
+    let updatedBookings = curr.bookings;
+    const changedBookings: Booking[] = [];
+
+    if (rentalType === 'monthly') {
+      updatedTenants = curr.tenants.map(t => {
+        if (t.status !== 'checked_out' && (t.roomId === roomId || t.roomNumber === baseRoom.number)) {
+          if (t.monthlyRent !== safeRate) {
+            const nextT = { ...t, monthlyRent: safeRate };
+            changedTenants.push(nextT);
+            return nextT;
+          }
+        }
+        return t;
+      });
+
+      // Keep the latest active monthly booking aligned with current room monthly rate
+      const activeMonthlyBooking = curr.bookings.find(
+        b =>
+          b.rentalType === 'monthly' &&
+          b.paymentStatus !== 'cancelled' &&
+          (b.roomId === roomId || b.roomNumber === baseRoom.number)
+      );
+      if (activeMonthlyBooking) {
+        const nextTotal = safeRate + (activeMonthlyBooking.deposit || 0);
+        if (activeMonthlyBooking.roomRateTotal !== safeRate || activeMonthlyBooking.totalAmount !== nextTotal) {
+          updatedBookings = curr.bookings.map(b => {
+            if (b.id !== activeMonthlyBooking.id) return b;
+            const nextB: Booking = {
+              ...b,
+              roomRateTotal: safeRate,
+              totalAmount: nextTotal,
+            };
+            changedBookings.push(nextB);
+            return nextB;
+          });
+        }
+      }
+    }
+
+    const occupant = getRoomOccupant(changedRoom || baseRoom, updatedTenants, updatedBookings);
+    const occupantRentalType = occupant?.rentalType || 'monthly';
+    const shouldSyncBills = occupantRentalType === rentalType;
+    const { updatedBills, changedBills } = shouldSyncBills
+      ? syncUnpaidBillsForRoomRent(curr.bills, changedRoom || baseRoom, safeRate)
+      : { updatedBills: curr.bills, changedBills: [] };
+
+    const partial: Partial<typeof latestStateRef.current> = { rooms: updatedRooms };
+    const broadcasts: Array<{ action: RealtimeSyncPayload['action']; data: any }> = [
+      { action: 'ROOMS_UPDATE', data: updatedRooms },
+    ];
+    if (changedTenants.length > 0) {
+      partial.tenants = updatedTenants;
+      broadcasts.push({ action: 'TENANTS_UPDATE', data: updatedTenants });
+    }
+    if (changedBookings.length > 0) {
+      partial.bookings = updatedBookings;
+      broadcasts.push({ action: 'BOOKINGS_UPDATE', data: updatedBookings });
+    }
+    if (changedBills.length > 0) {
+      partial.bills = updatedBills;
+      broadcasts.push({ action: 'BILLS_UPDATE', data: updatedBills });
+    }
+
+    commitLocalMutation(partial, broadcasts);
+
+    if (changedRoom) void trackCloudWrite(() => saveRoomsToCloud([changedRoom]));
+    if (changedTenants.length > 0) void trackCloudWrite(() => saveTenantsToCloud(changedTenants));
+    if (changedBookings.length > 0) void trackCloudWrite(() => saveBookingsToCloud(changedBookings));
+    if (changedBills.length > 0) {
+      void trackCloudWrite(() => saveBillsToCloud(changedBills));
+      if (selectedBillIdRef.current) {
+        const updatedOpenBill = changedBills.find(b => b.id === selectedBillIdRef.current);
+        if (updatedOpenBill) setSelectedBillForInvoice(updatedOpenBill);
+      }
+    }
+  };
+
   const handleUpdateRoom = (updatedRoom: Room) => {
     const curr = latestStateRef.current;
+    const prevRoom = curr.rooms.find(r => r.id === updatedRoom.id);
     let roomToSave = updatedRoom;
     if (updatedRoom.status === 'occupied' && !updatedRoom.currentTenant) {
       const occ = getRoomOccupant(updatedRoom, curr.tenants, curr.bookings);
@@ -684,41 +839,30 @@ export default function App() {
     } else if (updatedRoom.status !== 'occupied' && updatedRoom.status !== 'reserved' && updatedRoom.currentTenant) {
       roomToSave = { ...updatedRoom, currentTenant: undefined };
     }
+
+    const monthlyChanged = !prevRoom || prevRoom.monthlyRate !== roomToSave.monthlyRate;
+    const dailyChanged = !prevRoom || prevRoom.dailyRate !== roomToSave.dailyRate;
+
+    if (monthlyChanged) {
+      applySyncedRoomRateUpdate(roomToSave.id, roomToSave.monthlyRate, 'monthly', roomToSave);
+      return;
+    }
+    if (dailyChanged) {
+      applySyncedRoomRateUpdate(roomToSave.id, roomToSave.dailyRate, 'daily', roomToSave);
+      return;
+    }
+
     const updated = curr.rooms.map(r => r.id === roomToSave.id ? roomToSave : r);
     commitLocalMutation({ rooms: updated }, [{ action: 'ROOMS_UPDATE', data: updated }]);
-    saveRoomsToCloud([roomToSave]);
+    void trackCloudWrite(() => saveRoomsToCloud([roomToSave]));
   };
 
   const handleUpdateRoomMonthlyRate = (roomId: string, newRate: number) => {
-    const curr = latestStateRef.current;
-    const targetRoom = curr.rooms.find(r => r.id === roomId);
-    const updatedRooms = curr.rooms.map(r => r.id === roomId ? { ...r, monthlyRate: newRate } : r);
-    const changedRoom = updatedRooms.find(r => r.id === roomId);
+    applySyncedRoomRateUpdate(roomId, newRate, 'monthly');
+  };
 
-    let updatedTenants = curr.tenants;
-    const changedTenants: Tenant[] = [];
-    if (targetRoom) {
-      updatedTenants = curr.tenants.map(t => {
-        if (t.roomId === roomId || t.roomNumber === targetRoom.number) {
-          const nextT = { ...t, monthlyRent: newRate };
-          changedTenants.push(nextT);
-          return nextT;
-        }
-        return t;
-      });
-    }
-
-    commitLocalMutation(
-      { rooms: updatedRooms, tenants: updatedTenants },
-      [
-        { action: 'ROOMS_UPDATE', data: updatedRooms },
-        ...(targetRoom ? [{ action: 'TENANTS_UPDATE' as const, data: updatedTenants }] : []),
-      ]
-    );
-    if (changedRoom) saveRoomsToCloud([changedRoom]);
-    if (changedTenants.length > 0) {
-      saveTenantsToCloud(changedTenants);
-    }
+  const handleUpdateRoomRate = (roomId: string, newRate: number, rentalType: 'monthly' | 'daily') => {
+    applySyncedRoomRateUpdate(roomId, newRate, rentalType);
   };
 
   const handleRefreshAllData = async () => {
@@ -1360,11 +1504,16 @@ export default function App() {
     newTotalAmount: number,
     paymentMethod?: Booking['paymentMethod']
   ) => {
+    const curr = latestStateRef.current;
+    const targetBooking = curr.bookings.find(b => b.id === bookingId);
+    if (!targetBooking) return;
+
     const safeAmount = Math.max(0, Number(newTotalAmount) || 0);
-    const updated = latestStateRef.current.bookings.map(b => {
+    const deposit = targetBooking.deposit || 0;
+    const nextRoomRateTotal = safeAmount >= deposit ? safeAmount - deposit : safeAmount;
+
+    const updatedBookings = curr.bookings.map(b => {
       if (b.id !== bookingId) return b;
-      const deposit = b.deposit || 0;
-      const nextRoomRateTotal = safeAmount >= deposit ? safeAmount - deposit : safeAmount;
       return {
         ...b,
         totalAmount: safeAmount,
@@ -1372,9 +1521,78 @@ export default function App() {
         ...(paymentMethod ? { paymentMethod } : {}),
       };
     });
-    const changedBooking = updated.find(b => b.id === bookingId);
-    commitLocalMutation({ bookings: updated }, [{ action: 'BOOKINGS_UPDATE', data: updated }]);
-    if (changedBooking) saveBookingsToCloud([changedBooking]);
+    const changedBooking = updatedBookings.find(b => b.id === bookingId);
+
+    // If this is the active monthly booking for an occupied room/tenant, also sync room monthlyRate, tenant monthlyRent & unpaid bills
+    let updatedRooms = curr.rooms;
+    let changedRoom: Room | undefined;
+    let updatedTenants = curr.tenants;
+    const changedTenants: Tenant[] = [];
+    let updatedBills = curr.bills;
+    let changedBills: UtilityBill[] = [];
+
+    if (targetBooking.rentalType === 'monthly' && targetBooking.paymentStatus !== 'cancelled' && nextRoomRateTotal > 0) {
+      const matchedRoom = curr.rooms.find(
+        r => r.id === targetBooking.roomId || r.number === targetBooking.roomNumber
+      );
+      const latestActiveBookingForRoom = curr.bookings.find(
+        b =>
+          b.rentalType === 'monthly' &&
+          b.paymentStatus !== 'cancelled' &&
+          (b.roomId === targetBooking.roomId || b.roomNumber === targetBooking.roomNumber)
+      );
+      const isCurrentActiveBooking = !latestActiveBookingForRoom || latestActiveBookingForRoom.id === bookingId;
+
+      if (matchedRoom && isCurrentActiveBooking) {
+        if (matchedRoom.monthlyRate !== nextRoomRateTotal) {
+          updatedRooms = curr.rooms.map(r =>
+            r.id === matchedRoom.id ? { ...r, monthlyRate: nextRoomRateTotal } : r
+          );
+          changedRoom = updatedRooms.find(r => r.id === matchedRoom.id);
+        }
+
+        updatedTenants = curr.tenants.map(t => {
+          if (
+            t.status !== 'checked_out' &&
+            (t.roomId === matchedRoom.id || t.roomNumber === matchedRoom.number)
+          ) {
+            if (t.monthlyRent !== nextRoomRateTotal) {
+              const nextT = { ...t, monthlyRent: nextRoomRateTotal };
+              changedTenants.push(nextT);
+              return nextT;
+            }
+          }
+          return t;
+        });
+
+        const syncedBills = syncUnpaidBillsForRoomRent(curr.bills, matchedRoom, nextRoomRateTotal);
+        updatedBills = syncedBills.updatedBills;
+        changedBills = syncedBills.changedBills;
+      }
+    }
+
+    const partial: Partial<typeof latestStateRef.current> = { bookings: updatedBookings };
+    const broadcasts: Array<{ action: RealtimeSyncPayload['action']; data: any }> = [
+      { action: 'BOOKINGS_UPDATE', data: updatedBookings },
+    ];
+    if (changedRoom) {
+      partial.rooms = updatedRooms;
+      broadcasts.push({ action: 'ROOMS_UPDATE', data: updatedRooms });
+    }
+    if (changedTenants.length > 0) {
+      partial.tenants = updatedTenants;
+      broadcasts.push({ action: 'TENANTS_UPDATE', data: updatedTenants });
+    }
+    if (changedBills.length > 0) {
+      partial.bills = updatedBills;
+      broadcasts.push({ action: 'BILLS_UPDATE', data: updatedBills });
+    }
+
+    commitLocalMutation(partial, broadcasts);
+    if (changedBooking) void trackCloudWrite(() => saveBookingsToCloud([changedBooking]));
+    if (changedRoom) void trackCloudWrite(() => saveRoomsToCloud([changedRoom!]));
+    if (changedTenants.length > 0) void trackCloudWrite(() => saveTenantsToCloud(changedTenants));
+    if (changedBills.length > 0) void trackCloudWrite(() => saveBillsToCloud(changedBills));
   };
 
   const handleCloudDataSynced = (data: {
@@ -1486,6 +1704,7 @@ export default function App() {
                   utilityConfig={utilityConfig}
                   onUpdateUtilityConfig={handleUpdateUtilityConfig}
                   onUpdateRoomMeters={handleUpdateRoomMeters}
+                  onUpdateRoomRate={handleUpdateRoomRate}
                   onGenerateBill={handleGenerateBill}
                   onDeleteBill={handleDeleteBill}
                   onOpenInvoiceModal={handleOpenInvoiceModal}
@@ -1508,6 +1727,7 @@ export default function App() {
                   onDeleteTenant={handleDeleteTenant}
                   onUpdateBookingStatus={handleUpdateBookingStatus}
                   onUpdateBookingAmount={handleUpdateBookingAmount}
+                  onUpdateRoomMonthlyRate={handleUpdateRoomMonthlyRate}
                   onExtendBooking={handleExtendBooking}
                   onExtendTenant={handleExtendTenant}
                   onDeleteBooking={handleDeleteBooking}
