@@ -21,6 +21,7 @@ interface AdminDashboardProps {
   onNavigateTab: (tab: 'dashboard' | 'rooms' | 'utilities' | 'bookings' | 'settings') => void;
   onSelectRoom: (room: Room) => void;
   onOpenInvoiceModal: (bill: UtilityBill) => void;
+  onUpdateBillStatus?: (billId: string, status: 'paid' | 'unpaid' | 'partial') => void;
   onNewBookingClick: () => void;
   onUpdateRoomMonthlyRate?: (roomId: string, newRate: number) => void;
   onRefreshData?: () => Promise<void> | void;
@@ -35,6 +36,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onNavigateTab,
   onSelectRoom,
   onOpenInvoiceModal,
+  onUpdateBillStatus,
   onNewBookingClick,
   onUpdateRoomMonthlyRate,
   onRefreshData,
@@ -170,8 +172,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       <DueBillsAlertBanner
         bills={bills}
         property={property}
+        tenants={tenants}
         onOpenLineModal={(b) => setLineNotifyBill(b)}
         onOpenInvoiceModal={onOpenInvoiceModal}
+        onUpdateBillStatus={onUpdateBillStatus}
       />
 
       {/* 4 Main Stat Metric Cards */}

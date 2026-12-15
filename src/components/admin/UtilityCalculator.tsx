@@ -14,7 +14,9 @@ import { compressImageToBase64 } from '../../utils/slipHelpers';
 import { RoomBillHistoryModal } from './RoomBillHistoryModal';
 import { DueBillsAlertBanner } from './DueBillsAlertBanner';
 import { LineBillNotifyModal } from './LineBillNotifyModal';
+import { LineBatchBillModal } from './LineBatchBillModal';
 import { MeterPhotoLightboxModal } from './MeterPhotoLightboxModal';
+import { isBillPendingLineSlipReview } from '../../lib/lineService';
 
 interface UtilityCalculatorProps {
   rooms: Room[];
@@ -71,6 +73,7 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
   const [billToDelete, setBillToDelete] = useState<UtilityBill | null>(null);
   const [selectedRoomForHistory, setSelectedRoomForHistory] = useState<Room | null>(null);
   const [lineNotifyBill, setLineNotifyBill] = useState<UtilityBill | null>(null);
+  const [showBatchLineModal, setShowBatchLineModal] = useState(false);
   const [photoLightboxRoomId, setPhotoLightboxRoomId] = useState<string | null>(null);
   const [photoLightboxBillId, setPhotoLightboxBillId] = useState<string | null>(null);
   const [uploadingElecPhotoKey, setUploadingElecPhotoKey] = useState<string | null>(null);
@@ -681,9 +684,11 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
       {/* Due & Overdue Bills Alert Banner with LINE Notification */}
       <DueBillsAlertBanner
         bills={existingBills}
+        tenants={tenants}
         property={property}
         onOpenLineModal={(b) => setLineNotifyBill(b)}
         onOpenInvoiceModal={onOpenInvoiceModal}
+        onUpdateBillStatus={onUpdateBillStatus}
       />
 
       {/* Header Banner & Live Unit Rate Bar */}
@@ -829,12 +834,21 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
               </div>
             </div>
 
-            {/* Batch Action */}
-            <div className="flex items-center gap-2">
+            {/* Batch Actions */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowBatchLineModal(true)}
+                className="w-full sm:w-auto px-4 py-2.5 bg-[#06C755] hover:bg-[#05b34c] text-white rounded-xl text-xs font-bold shadow-sm flex items-center justify-center gap-2 transition-all cursor-pointer"
+              >
+                <MessageCircle className="w-4 h-4" />
+                <span>ส่งบิล LINE รวดเดียว (รายห้อง)</span>
+              </button>
+
               <button
                 type="button"
                 onClick={handleBatchGenerate}
-                className="w-full md:w-auto px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold shadow-md shadow-indigo-100 flex items-center justify-center gap-2 transition-all cursor-pointer"
+                className="w-full sm:w-auto px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-semibold shadow-md shadow-indigo-100 flex items-center justify-center gap-2 transition-all cursor-pointer"
               >
                 <FileText className="w-4 h-4" />
                 <span>ออกใบแจ้งหนี้อัตโนมัติทุกห้อง (Batch Bill)</span>
@@ -1209,7 +1223,7 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
                             {formatCurrency(totalRoomBill)}
                           </div>
                           {existingBill && (
-                            <div className="flex items-center justify-end gap-1 mt-0.5">
+                            <div className="flex items-center justify-end gap-1 mt-0.5 flex-wrap">
                               <span className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold ${
                                 existingBill.paymentStatus === 'paid'
                                   ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
@@ -1217,6 +1231,17 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
                               }`}>
                                 {existingBill.paymentStatus === 'paid' ? 'ชำระแล้ว' : 'ออกบิลแล้ว'}
                               </span>
+                              {isBillPendingLineSlipReview(existingBill) && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenInvoiceModal(existingBill)}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-[#06C755]/10 text-[#059c42] border border-[#06C755]/30 hover:bg-[#06C755]/20 cursor-pointer transition-colors"
+                                  title="ผู้เช่าส่งสลิปโอนเงินผ่าน LINE แล้ว คลิกเพื่อตรวจสอบ"
+                                >
+                                  <ImageIcon className="w-2.5 h-2.5" />
+                                  <span>มีสลิปรอตรวจ</span>
+                                </button>
+                              )}
                               {(isMeterModifiedFromBill || isRentModifiedFromBill) && (
                                 <span
                                   className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-700 border border-rose-200"
@@ -1486,16 +1511,26 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
               </div>
             </div>
 
-            {/* Search Input */}
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                placeholder="ค้นหาห้อง, ผู้เช่า, เลขที่บิล..."
-                value={historySearchQuery}
-                onChange={(e) => setHistorySearchQuery(e.target.value)}
-                className="w-full md:w-60 bg-slate-50 border border-slate-200 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-800 outline-none focus:bg-white focus:border-indigo-500"
-              />
+            {/* Search Input & Batch LINE */}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 sm:flex-initial">
+                <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  placeholder="ค้นหาห้อง, ผู้เช่า, เลขที่บิล..."
+                  value={historySearchQuery}
+                  onChange={(e) => setHistorySearchQuery(e.target.value)}
+                  className="w-full md:w-56 bg-slate-50 border border-slate-200 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-800 outline-none focus:bg-white focus:border-indigo-500"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowBatchLineModal(true)}
+                className="px-3.5 py-1.5 bg-[#06C755] hover:bg-[#05b34c] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer transition-colors"
+              >
+                <MessageCircle className="w-3.5 h-3.5" />
+                <span>ส่งบิล LINE รวดเดียว</span>
+              </button>
             </div>
           </div>
 
@@ -1632,32 +1667,45 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
 
                           {/* Payment Status Toggle */}
                           <td className="py-3 px-3 text-center">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (onUpdateBillStatus) {
-                                  onUpdateBillStatus(bill.id, isPaid ? 'unpaid' : 'paid');
-                                }
-                              }}
-                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border transition-all cursor-pointer ${
-                                isPaid
-                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-                                  : 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'
-                              }`}
-                              title="คลิกเพื่อสลับสถานะการชำระเงิน"
-                            >
-                              {isPaid ? (
-                                <>
-                                  <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                                  <span>ชำระแล้ว</span>
-                                </>
-                              ) : (
-                                <>
-                                  <AlertTriangle className="w-3 h-3 text-amber-600" />
-                                  <span>รอชำระ</span>
-                                </>
+                            <div className="flex flex-col items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (onUpdateBillStatus) {
+                                    onUpdateBillStatus(bill.id, isPaid ? 'unpaid' : 'paid');
+                                  }
+                                }}
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold border transition-all cursor-pointer ${
+                                  isPaid
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                                    : 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100'
+                                }`}
+                                title="คลิกเพื่อสลับสถานะการชำระเงิน"
+                              >
+                                {isPaid ? (
+                                  <>
+                                    <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                                    <span>ชำระแล้ว</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <AlertTriangle className="w-3 h-3 text-amber-600" />
+                                    <span>รอชำระ</span>
+                                  </>
+                                )}
+                              </button>
+                              {isBillPendingLineSlipReview(bill) && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenInvoiceModal(bill)}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-[#06C755]/10 text-[#059c42] border border-[#06C755]/30 hover:bg-[#06C755]/20 cursor-pointer transition-colors"
+                                  title="ผู้เช่าส่งสลิปโอนเงินผ่าน LINE แล้ว คลิกเพื่อตรวจสอบ"
+                                >
+                                  <ImageIcon className="w-2.5 h-2.5" />
+                                  <span>ตรวจสลิป LINE</span>
+                                </button>
                               )}
-                            </button>
+                            </div>
                           </td>
 
                           {/* Actions */}
@@ -2163,6 +2211,18 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
         onClose={() => setLineNotifyBill(null)}
         bill={lineNotifyBill}
         property={property}
+      />
+
+      {/* LINE Batch Bill Sender Modal */}
+      <LineBatchBillModal
+        isOpen={showBatchLineModal}
+        onClose={() => setShowBatchLineModal(false)}
+        bills={existingBills}
+        tenants={tenants}
+        property={property}
+        initialScope="unpaid"
+        initialMonthFilter={selectedMonth}
+        onOpenSingleLineModal={(b) => setLineNotifyBill(b)}
       />
 
       {/* Electricity Meter Photo Comparison Lightbox (Matrix Edit Mode) */}

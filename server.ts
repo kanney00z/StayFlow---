@@ -740,7 +740,185 @@ app.post('/api/line/webhook-config', async (req: Request, res: Response) => {
   }
 });
 
-// 1c. LINE Webhook (auto-captures User ID & display profile when tenant adds OA or texts their room)
+async function matchRoomFromCloudOrState(msgText?: string): Promise<{ roomNumber?: string; tenantName?: string }> {
+  if (!msgText) return {};
+  const lower = msgText.toLowerCase();
+  const roomsList = Array.isArray(inMemoryState?.rooms) ? inMemoryState.rooms : [];
+  const localMatch = roomsList.find((r: any) =>
+    r?.number && lower.includes(String(r.number).toLowerCase())
+  );
+  if (localMatch) {
+    return {
+      roomNumber: String(localMatch.number),
+      tenantName: localMatch.currentTenant?.name || undefined,
+    };
+  }
+  try {
+    const resp = await fetch(`${SUPABASE_LINE_URL}/rest/v1/rooms?select=number,current_tenant`, {
+      headers: {
+        apikey: SUPABASE_LINE_KEY,
+        Authorization: `Bearer ${SUPABASE_LINE_KEY}`,
+      }
+    });
+    if (resp.ok) {
+      const rows: any = await resp.json();
+      if (Array.isArray(rows)) {
+        const cloudMatch = rows.find((r: any) => r?.number && lower.includes(String(r.number).toLowerCase()));
+        if (cloudMatch) {
+          return {
+            roomNumber: String(cloudMatch.number),
+            tenantName: cloudMatch.current_tenant?.name || undefined,
+          };
+        }
+      }
+    }
+  } catch {
+    // Non-fatal
+  }
+  return {};
+}
+
+const ALLOWED_SLIP_MIME_TYPES = new Set(['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif']);
+const MAX_LINE_SLIP_BYTES = 4 * 1024 * 1024;
+
+async function fetchLineMessageImageDataUrl(
+  messageId: string,
+  token: string
+): Promise<{ dataUrl?: string; tooLarge?: boolean; error?: string }> {
+  if (!messageId || !/^[a-zA-Z0-9_-]{1,128}$/.test(messageId)) {
+    return { error: 'Invalid LINE message ID' };
+  }
+  try {
+    const resp = await fetch(`https://api-data.line.me/v2/bot/message/${encodeURIComponent(messageId)}/content`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!resp.ok) {
+      return { error: `LINE content fetch failed (${resp.status})` };
+    }
+    const rawType = (resp.headers.get('content-type') || 'image/jpeg').split(';')[0].trim().toLowerCase();
+    const mimeType = rawType === 'image/jpg' ? 'image/jpeg' : rawType;
+    if (!ALLOWED_SLIP_MIME_TYPES.has(mimeType)) {
+      return { error: 'Unsupported image content type' };
+    }
+    const contentLengthHeader = Number(resp.headers.get('content-length') || 0);
+    if (contentLengthHeader > MAX_LINE_SLIP_BYTES) {
+      return { tooLarge: true, error: 'Image too large' };
+    }
+    const arrayBuf = await resp.arrayBuffer();
+    if (arrayBuf.byteLength === 0) {
+      return { error: 'Empty image payload' };
+    }
+    if (arrayBuf.byteLength > MAX_LINE_SLIP_BYTES) {
+      return { tooLarge: true, error: 'Image exceeds 4MB limit' };
+    }
+    const base64 = Buffer.from(arrayBuf).toString('base64');
+    return { dataUrl: `data:${mimeType};base64,${base64}` };
+  } catch (err: any) {
+    return { error: err?.message || 'Failed to download LINE image' };
+  }
+}
+
+async function attachLineSlipToRoomBill(
+  roomNumber: string,
+  slipDataUrl: string
+): Promise<{ matched: boolean; billNumber?: string; grandTotal?: number; billId?: string }> {
+  const receivedAtStr = new Date().toISOString().replace('T', ' ').slice(0, 16);
+  const slipMethodLabel = 'โอนเงินผ่าน LINE (รอตรวจสอบ)';
+  let targetBillId: string | undefined;
+  let targetBillNumber: string | undefined;
+  let targetGrandTotal: number | undefined;
+
+  // 1. Check Supabase utility_bills first
+  try {
+    const resp = await fetch(
+      `${SUPABASE_LINE_URL}/rest/v1/utility_bills?room_number=eq.${encodeURIComponent(roomNumber)}&order=billing_date.desc,created_at.desc&limit=10`,
+      {
+        headers: {
+          apikey: SUPABASE_LINE_KEY,
+          Authorization: `Bearer ${SUPABASE_LINE_KEY}`,
+        },
+      }
+    );
+    if (resp.ok) {
+      const rows: any = await resp.json();
+      if (Array.isArray(rows) && rows.length > 0) {
+        const unpaidRow = rows.find((b: any) => b?.payment_status !== 'paid');
+        if (unpaidRow) {
+          targetBillId = String(unpaidRow.id);
+          targetBillNumber = unpaidRow.bill_number ? String(unpaidRow.bill_number) : undefined;
+          targetGrandTotal = Number(unpaidRow.grand_total || 0);
+
+          await fetch(
+            `${SUPABASE_LINE_URL}/rest/v1/utility_bills?id=eq.${encodeURIComponent(targetBillId)}`,
+            {
+              method: 'PATCH',
+              headers: {
+                'Content-Type': 'application/json',
+                apikey: SUPABASE_LINE_KEY,
+                Authorization: `Bearer ${SUPABASE_LINE_KEY}`,
+              },
+              body: JSON.stringify({
+                slip_image: slipDataUrl,
+                paid_method: slipMethodLabel,
+                paid_date: receivedAtStr,
+              }),
+            }
+          );
+        }
+      }
+    }
+  } catch {
+    // Fallback to inMemoryState below
+  }
+
+  // 2. Sync inMemoryState.bills as well
+  if (inMemoryState && Array.isArray(inMemoryState.bills)) {
+    let memIdx = targetBillId
+      ? inMemoryState.bills.findIndex((b: any) => b?.id === targetBillId)
+      : -1;
+
+    if (memIdx < 0 && !targetBillId) {
+      memIdx = inMemoryState.bills.findIndex(
+        (b: any) =>
+          String(b?.roomNumber || '').toLowerCase() === roomNumber.toLowerCase() &&
+          b?.paymentStatus !== 'paid'
+      );
+    }
+
+    if (memIdx >= 0) {
+      const existing = inMemoryState.bills[memIdx];
+      targetBillId = targetBillId || String(existing.id);
+      targetBillNumber = targetBillNumber || existing.billNumber;
+      targetGrandTotal = targetGrandTotal ?? Number(existing.grandTotal || 0);
+      inMemoryState.bills[memIdx] = {
+        ...existing,
+        slipImage: slipDataUrl,
+        slipDate: receivedAtStr,
+        paidDate: receivedAtStr,
+        paidMethod: slipMethodLabel,
+        note: existing.note
+          ? `${existing.note}\n[รับสลิปจาก LINE เมื่อ ${receivedAtStr}]`
+          : `ได้รับสลิปแจ้งโอนผ่าน LINE เมื่อ ${receivedAtStr} (รอตรวจสอบ)`,
+      };
+      inMemoryState.updatedAt = Date.now();
+      persistStateToDisk();
+    }
+  }
+
+  if (!targetBillId) {
+    return { matched: false };
+  }
+
+  return {
+    matched: true,
+    billId: targetBillId,
+    billNumber: targetBillNumber,
+    grandTotal: targetGrandTotal,
+  };
+}
+
+// 1c. LINE Webhook (auto-captures User ID, room binding, and incoming payment slip images)
 app.get('/api/line/webhook', (_req: Request, res: Response) => {
   res.status(200).json({ ok: true, service: 'StayFlow LINE Webhook' });
 });
@@ -751,6 +929,18 @@ app.post('/api/line/webhook', async (req: Request, res: Response) => {
     const events = Array.isArray(req.body?.events) ? req.body.events : [];
     const token = getActiveLineToken();
     let anyCaptured = false;
+    let anySlipReceived = false;
+
+    const sendLineReply = async (replyToken: string, text: string) => {
+      await fetch('https://api.line.me/v2/bot/message/reply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          replyToken,
+          messages: [{ type: 'text', text }]
+        })
+      }).catch(() => {});
+    };
 
     for (const ev of events) {
       const userId = ev?.source?.userId || ev?.source?.groupId || ev?.source?.roomId;
@@ -758,52 +948,99 @@ app.post('/api/line/webhook', async (req: Request, res: Response) => {
 
       const isUser = userId.startsWith('U');
       const profile = isUser ? await fetchLineUserProfile(userId, token) : null;
-      let matchedRoom: string | undefined;
-      let matchedTenantName: string | undefined;
-      const msgText = ev?.type === 'message' && ev?.message?.type === 'text' ? String(ev.message.text || '').trim() : undefined;
+      const msgType = ev?.type === 'message' ? ev?.message?.type : undefined;
+      const msgText = msgType === 'text' ? String(ev.message.text || '').trim() : undefined;
+      const roomMatch = await matchRoomFromCloudOrState(msgText);
 
-      if (msgText && inMemoryState) {
-        const roomsList = Array.isArray(inMemoryState.rooms) ? inMemoryState.rooms : [];
-        const foundRoom = roomsList.find((r: any) =>
-          r?.number && msgText.toLowerCase().includes(String(r.number).toLowerCase())
-        );
-        if (foundRoom) {
-          matchedRoom = String(foundRoom.number);
-          matchedTenantName = foundRoom.currentTenant?.name;
-        }
-      }
-
-      upsertLineContact({
+      const savedContact = upsertLineContact({
         userId,
         displayName: profile?.displayName || (!isUser ? `กลุ่ม LINE (${userId.slice(0, 8)}...)` : undefined),
         pictureUrl: profile?.pictureUrl,
-        roomNumber: matchedRoom,
-        tenantName: matchedTenantName,
-        lastMessage: msgText || (ev?.type === 'follow' ? 'เพิ่มเพื่อนใหม่' : ev?.type === 'join' ? 'เชิญเข้ากลุ่ม' : undefined)
+        roomNumber: roomMatch.roomNumber,
+        tenantName: roomMatch.tenantName,
+        lastMessage:
+          msgText ||
+          (msgType === 'image'
+            ? '📸 ส่งรูปสลิปแจ้งโอน'
+            : ev?.type === 'follow'
+              ? 'เพิ่มเพื่อนใหม่'
+              : ev?.type === 'join'
+                ? 'เชิญเข้ากลุ่ม'
+                : undefined)
       });
       anyCaptured = true;
 
-      if (ev?.replyToken && isUser && (ev?.type === 'follow' || (msgText && /^(ลงทะเบียน|ห้อง|id|เช็ค|บิล)/i.test(msgText)))) {
-        const replyText = matchedRoom
-          ? `✅ ลงทะเบียนรับบิลห้อง ${matchedRoom} เรียบร้อยแล้วครับ!\n👤 ชื่อ LINE: ${profile?.displayName || '-'}\nรหัสผู้รับ: ${userId}`
+      if (msgType === 'image' && ev?.message?.id) {
+        let resolvedRoom = savedContact.roomNumber;
+        if (!resolvedRoom) {
+          const cloudContacts = await readSupabaseLineContacts();
+          const cloudMatch = cloudContacts.find(c => c.userId === userId);
+          resolvedRoom = cloudMatch?.roomNumber;
+        }
+
+        if (!resolvedRoom) {
+          if (ev?.replyToken && isUser) {
+            await sendLineReply(
+              ev.replyToken,
+              `📸 ได้รับรูปภาพของคุณแล้วครับ แต่ระบบยังไม่ทราบเลขห้องของคุณ\nกรุณาพิมพ์เลขห้องพัก (เช่น "101" หรือ "Dev") แล้วส่งสลิปใหม่อีกครั้งนะครับ 🙏`
+            );
+          }
+          continue;
+        }
+
+        const imgRes = await fetchLineMessageImageDataUrl(String(ev.message.id), token);
+        if (imgRes.tooLarge) {
+          if (ev?.replyToken && isUser) {
+            await sendLineReply(
+              ev.replyToken,
+              `⚠️ รูปสลิปมีขนาดใหญ่เกิน 4MB กรุณาแคปหน้าจอหรือย่อขนาดรูปแล้วส่งใหม่อีกครั้งนะครับ`
+            );
+          }
+          continue;
+        }
+        if (!imgRes.dataUrl) {
+          continue;
+        }
+
+        const attachRes = await attachLineSlipToRoomBill(resolvedRoom, imgRes.dataUrl);
+        if (attachRes.matched) {
+          anySlipReceived = true;
+          upsertLineContact({
+            userId,
+            lastMessage: `📸 ส่งสลิปห้อง ${resolvedRoom} (${attachRes.billNumber || 'รอบล่าสุด'})`
+          });
+          if (ev?.replyToken && isUser) {
+            const totalLabel = typeof attachRes.grandTotal === 'number'
+              ? `฿${formatMoney(attachRes.grandTotal)}`
+              : '-';
+            await sendLineReply(
+              ev.replyToken,
+              `✅ ได้รับสลิปแจ้งโอนห้อง ${resolvedRoom} เรียบร้อยแล้วครับ!\n📋 เลขที่บิล: ${attachRes.billNumber || '-'}\n💰 ยอดบิล: ${totalLabel}\n⏳ แอดมินกำลังตรวจสอบสลิปและยืนยันรับชำระให้นะครับ 🙏`
+            );
+          }
+        } else if (ev?.replyToken && isUser) {
+          await sendLineReply(
+            ev.replyToken,
+            `📸 ได้รับรูปสลิปของห้อง ${resolvedRoom} แล้วครับ แต่ขณะนี้ไม่พบบิลที่มียอดค้างชำระในระบบ\nหากมีข้อสงสัยติดต่อผู้ดูแลหอพักได้เลยครับ`
+          );
+        }
+        continue;
+      }
+
+      if (ev?.replyToken && isUser && (ev?.type === 'follow' || roomMatch.roomNumber || (msgText && /^(ลงทะเบียน|ห้อง|id|เช็ค|บิล)/i.test(msgText)))) {
+        const replyText = roomMatch.roomNumber
+          ? `✅ ลงทะเบียนรับบิลห้อง ${roomMatch.roomNumber} เรียบร้อยแล้วครับ!\n👤 ชื่อ LINE: ${profile?.displayName || '-'}\nรหัสผู้รับ: ${userId}`
           : `👋 สวัสดีครับ คุณ${profile?.displayName || ''}\nระบบบันทึกรายชื่อของคุณเรียบร้อยแล้ว (พิมพ์เลขห้องพักของท่าน เช่น "101" หรือ "Dev" เพื่อให้ระบบผูกห้องรับใบแจ้งหนี้อัตโนมัติ)`;
-        await fetch('https://api.line.me/v2/bot/message/reply', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-          body: JSON.stringify({
-            replyToken: ev.replyToken,
-            messages: [{ type: 'text', text: replyText }]
-          })
-        }).catch(() => {});
+        await sendLineReply(ev.replyToken, replyText);
       }
     }
 
-    if (anyCaptured) {
+    if (anyCaptured || anySlipReceived) {
       stateVersion += 1;
       broadcastServerSync({
         version: stateVersion,
         updatedAt: Date.now(),
-        reason: 'line_contact_added'
+        reason: anySlipReceived ? 'line_slip_received' : 'line_contact_added'
       });
     }
   } catch (err) {

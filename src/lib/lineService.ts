@@ -344,6 +344,9 @@ export async function saveLineContact(
     if (result.success && result.data?.contact) {
       const merged = mergeContacts([result.data.contact], getStoredLineContacts());
       saveStoredLineContacts(merged);
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('stayflow:line-contacts-updated'));
+      }
       return {
         success: true,
         contact: result.data.contact,
@@ -359,18 +362,82 @@ export async function saveLineContact(
 
   const merged = mergeContacts([fallbackContact], getStoredLineContacts());
   saveStoredLineContacts(merged);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('stayflow:line-contacts-updated'));
+  }
   return { success: true, contact: fallbackContact, profileFound: false };
 }
 
 export async function deleteLineContact(userId: string): Promise<boolean> {
   const nextLocal = getStoredLineContacts().filter(c => c.userId !== userId);
   saveStoredLineContacts(nextLocal);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('stayflow:line-contacts-updated'));
+  }
   try {
     const res = await fetch(`/api/line/contacts/${encodeURIComponent(userId)}`, { method: 'DELETE' });
     return res.ok;
   } catch {
     return true;
   }
+}
+
+export function isValidLineBotTargetId(id?: string | null): boolean {
+  if (!id || typeof id !== 'string') return false;
+  const trimmed = id.trim();
+  return (
+    trimmed.length >= 20 &&
+    !trimmed.startsWith('@') &&
+    (trimmed.startsWith('U') || trimmed.startsWith('C') || trimmed.startsWith('R'))
+  );
+}
+
+export function resolveBillLineRecipient(
+  bill: Pick<UtilityBill, 'roomId' | 'roomNumber'>,
+  contacts: LineContact[],
+  tenants: Array<{ roomId?: string; roomNumber?: string; lineUserId?: string; status?: string }> = []
+): { userId?: string; contact?: LineContact; source?: 'contact' | 'tenant' | 'storage' } {
+  const roomKey = String(bill.roomNumber || '').trim().toLowerCase();
+  if (roomKey) {
+    const matchedContact = contacts.find(
+      c => c.roomNumber && c.roomNumber.trim().toLowerCase() === roomKey && isValidLineBotTargetId(c.userId)
+    );
+    if (matchedContact) {
+      return { userId: matchedContact.userId, contact: matchedContact, source: 'contact' };
+    }
+  }
+
+  const matchedTenant = tenants.find(
+    t =>
+      t.status !== 'checked_out' &&
+      isValidLineBotTargetId(t.lineUserId) &&
+      ((bill.roomId && t.roomId === bill.roomId) ||
+        (roomKey && t.roomNumber && t.roomNumber.trim().toLowerCase() === roomKey))
+  );
+  if (matchedTenant?.lineUserId) {
+    const uid = matchedTenant.lineUserId.trim();
+    const matchedContact = contacts.find(c => c.userId === uid);
+    return { userId: uid, contact: matchedContact, source: 'tenant' };
+  }
+
+  try {
+    if (typeof window !== 'undefined' && bill.roomNumber) {
+      const savedUid = window.localStorage.getItem(`line_uid_${bill.roomNumber}`);
+      if (isValidLineBotTargetId(savedUid)) {
+        const uid = savedUid!.trim();
+        const matchedContact = contacts.find(c => c.userId === uid);
+        return { userId: uid, contact: matchedContact, source: 'storage' };
+      }
+    }
+  } catch {
+    // Ignore storage read error
+  }
+
+  return {};
+}
+
+export function isBillPendingLineSlipReview(bill: Pick<UtilityBill, 'paymentStatus' | 'slipImage'>): boolean {
+  return bill.paymentStatus !== 'paid' && Boolean(bill.slipImage && bill.slipImage.trim().length > 0);
 }
 
 export interface SendBillOptions {

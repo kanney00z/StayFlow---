@@ -86,11 +86,14 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
 
   // Sync state when bill changes
   useEffect(() => {
-    if (bill) {
-      const initialPaid = bill.paidAmount !== undefined 
-        ? bill.paidAmount 
-        : (bill.paymentStatus === 'paid' ? bill.grandTotal : 0);
-      
+    if (bill && isOpen) {
+      const hasPendingSlip = bill.paymentStatus !== 'paid' && Boolean(bill.slipImage);
+      const initialPaid =
+        bill.paidAmount !== undefined && bill.paidAmount > 0
+          ? bill.paidAmount
+          : (bill.paymentStatus === 'paid' || hasPendingSlip ? bill.grandTotal : 0);
+
+      setActiveTab(hasPendingSlip ? 'payment' : 'invoice');
       setPaidAmountInput(initialPaid);
       setPaymentMethod(bill.paidMethod ? (bill.paidMethod.startsWith('โอนเงินผ่าน') ? 'โอนเงินผ่านธนาคาร' : bill.paidMethod) : 'โอนเงินผ่านธนาคาร');
       setPaymentBank(property.bankName || 'ธนาคารกสิกรไทย (KBANK)');

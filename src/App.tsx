@@ -415,6 +415,13 @@ export default function App() {
     const unsubscribeSse = subscribeToServerSync(
       (evt) => {
         if (!isMounted) return;
+        if (evt.reason === 'line_contact_added' || evt.reason === 'line_slip_received') {
+          window.dispatchEvent(new CustomEvent('stayflow:line-contacts-updated'));
+        }
+        if (evt.reason === 'line_slip_received') {
+          setSyncToastMessage('ได้รับสลิปแจ้งโอนใหม่ผ่าน LINE แล้ว สามารถตรวจสอบและยืนยันยอดได้ที่แถบบิลรอตรวจสอบ');
+          setTimeout(() => setSyncToastMessage(null), 6000);
+        }
         if (evt.version > lastServerVersionRef.current) {
           if (evt.senderId && evt.senderId === CLIENT_SESSION_ID) {
             lastServerVersionRef.current = evt.version;
@@ -582,7 +589,19 @@ export default function App() {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'rooms' }, scheduleCloudRefresh)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'tenants' }, scheduleCloudRefresh)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'bookings' }, scheduleCloudRefresh)
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'utility_bills' }, scheduleCloudRefresh)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'utility_bills' }, (payload: any) => {
+        if (
+          payload?.eventType === 'UPDATE' &&
+          payload?.new?.slip_image &&
+          payload?.new?.paid_method === 'โอนเงินผ่าน LINE (รอตรวจสอบ)' &&
+          Date.now() - lastLocalSaveTimestamp.current >= 3000
+        ) {
+          const roomNum = payload.new.room_number ? `ห้อง ${payload.new.room_number} ` : '';
+          setSyncToastMessage(`ได้รับสลิปแจ้งโอน${roomNum}ผ่าน LINE แล้ว กดตรวจสอบได้ที่รายการบิล`);
+          setTimeout(() => setSyncToastMessage(null), 6000);
+        }
+        scheduleCloudRefresh();
+      })
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
           setIsSupabaseLive(true);
@@ -1669,6 +1688,7 @@ export default function App() {
                     setAdminTab('rooms');
                   }}
                   onOpenInvoiceModal={handleOpenInvoiceModal}
+                  onUpdateBillStatus={handleUpdateBillStatus}
                   onNewBookingClick={() => setAdminTab('bookings')}
                   onUpdateRoomMonthlyRate={handleUpdateRoomMonthlyRate}
                   onRefreshData={handleRefreshAllData}
