@@ -4,7 +4,7 @@ import {
   X, Printer, CheckCircle2, QrCode, Send, 
   Copy, Check, FileText, Calendar, Building2, User, Phone, Zap, Droplets, CreditCard,
   Upload, Image as ImageIcon, Trash2, Eye, DollarSign, Clock, AlertCircle, Sparkles,
-  RefreshCw, CheckCircle, ArrowRight, Scale, ShieldCheck, Download, MessageCircle, Camera
+  RefreshCw, CheckCircle, ArrowRight, Scale, ShieldCheck, Download, MessageCircle, Camera, Edit3
 } from 'lucide-react';
 import { UtilityBill, PropertyProfile, Room, Tenant, LeaseContract } from '../../types';
 import { formatCurrency, formatDateThai } from '../../utils/formatters';
@@ -39,6 +39,9 @@ interface InvoiceModalProps {
       note?: string;
     }
   ) => void;
+  onBatchUpdateBillDates?: (
+    items: Array<{ billId: string; dueDate?: string; billingDate?: string; paidDate?: string }>
+  ) => void;
   onUpdateBillContract?: (billId: string, contract: LeaseContract) => void;
   onUpdateBillMeterImages?: (
     billId: string,
@@ -56,6 +59,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   onClose,
   onUpdateStatus,
   onUpdateBillPayment,
+  onBatchUpdateBillDates,
   onUpdateBillContract,
   onUpdateBillMeterImages,
   bills = [],
@@ -82,6 +86,9 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   const [slipImage, setSlipImage] = useState<string | undefined>(undefined);
   const [slipReference, setSlipReference] = useState<string>('');
   const [paymentNote, setPaymentNote] = useState<string>('');
+  const [isEditingDates, setIsEditingDates] = useState<boolean>(false);
+  const [editBillingDate, setEditBillingDate] = useState<string>('');
+  const [editDueDate, setEditDueDate] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Sync state when bill changes
@@ -101,6 +108,9 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
       setSlipImage(bill.slipImage);
       setSlipReference(bill.slipReference || '');
       setPaymentNote(bill.note || '');
+      setIsEditingDates(false);
+      setEditBillingDate(bill.billingDate || '');
+      setEditDueDate(bill.dueDate || '');
       setShowQR(false);
       setSaveSuccessMsg(null);
     }
@@ -585,12 +595,78 @@ ${bill.paidAmount && bill.paidAmount > 0 ? `💵 ชำระแล้ว: ${for
                         <div className="text-xs text-slate-500">
                           ประจำเดือน: <strong className="text-slate-900">{bill.monthYear}</strong>
                         </div>
-                        <div className="text-xs text-slate-500">
-                          วันที่ออกบิล: <span className="font-mono">{formatDateThai(bill.billingDate)}</span>
-                        </div>
-                        <div className="text-xs text-rose-600 font-bold">
-                          กำหนดชำระ: <span className="font-mono">{formatDateThai(bill.dueDate)}</span>
-                        </div>
+                        {isEditingDates && onBatchUpdateBillDates ? (
+                          <div className="no-print mt-2 p-2.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2 text-left">
+                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                              <span className="text-slate-600 font-semibold">วันที่ออกบิล:</span>
+                              <input
+                                type="date"
+                                value={editBillingDate}
+                                onChange={(e) => setEditBillingDate(e.target.value)}
+                                className="bg-white border border-slate-300 rounded-lg px-2 py-1 font-mono text-xs text-slate-900 outline-none focus:border-indigo-500"
+                              />
+                            </div>
+                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                              <span className="text-rose-700 font-semibold">กำหนดชำระ:</span>
+                              <input
+                                type="date"
+                                value={editDueDate}
+                                onChange={(e) => setEditDueDate(e.target.value)}
+                                className="bg-white border border-rose-300 rounded-lg px-2 py-1 font-mono text-xs text-slate-900 outline-none focus:border-rose-500"
+                              />
+                            </div>
+                            <div className="flex items-center justify-end gap-1.5 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditBillingDate(bill.billingDate || '');
+                                  setEditDueDate(bill.dueDate || '');
+                                  setIsEditingDates(false);
+                                }}
+                                className="px-2 py-1 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-md text-[11px] font-semibold cursor-pointer"
+                              >
+                                ยกเลิก
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onBatchUpdateBillDates([
+                                    {
+                                      billId: bill.id,
+                                      billingDate: editBillingDate || bill.billingDate,
+                                      dueDate: editDueDate || bill.dueDate,
+                                    },
+                                  ]);
+                                  setIsEditingDates(false);
+                                }}
+                                className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-md text-[11px] font-bold cursor-pointer"
+                              >
+                                บันทึกวันที่
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="text-xs text-slate-500">
+                              วันที่ออกบิล: <span className="font-mono tabular-nums">{formatDateThai(bill.billingDate)}</span>
+                            </div>
+                            <div className="text-xs text-rose-600 font-bold flex items-center sm:justify-end gap-1.5">
+                              <span>
+                                กำหนดชำระ: <span className="font-mono tabular-nums">{formatDateThai(bill.dueDate)}</span>
+                              </span>
+                              {onBatchUpdateBillDates && (
+                                <button
+                                  type="button"
+                                  onClick={() => setIsEditingDates(true)}
+                                  className="no-print p-1 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded transition-colors cursor-pointer"
+                                  title="แก้ไขวันที่ออกบิล / กำหนดชำระ"
+                                >
+                                  <Edit3 className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          </>
+                        )}
                       </div>
                     </div>
 

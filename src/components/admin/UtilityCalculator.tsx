@@ -5,16 +5,17 @@ import {
   FileText, CheckCircle2, AlertTriangle, ArrowRight,
   TrendingUp, Download, Check, Sparkles, Building, User,
   Plus, Edit3, ChevronRight, SlidersHorizontal, Eye, Trash2, RotateCcw,
-  History, BarChart3, Search, Filter, Clock, MessageCircle, Camera, Image as ImageIcon, X
+  History, BarChart3, Search, Filter, Clock, MessageCircle, Camera, Image as ImageIcon, X, Calendar
 } from 'lucide-react';
 import { Room, UtilityRateConfig, UtilityBill, PropertyProfile, Tenant, Booking } from '../../types';
-import { formatCurrency, formatNumber } from '../../utils/formatters';
+import { formatCurrency, formatDateThai, formatNumber } from '../../utils/formatters';
 import { getRoomOccupant } from '../../utils/tenantResolver';
 import { compressImageToBase64 } from '../../utils/slipHelpers';
 import { RoomBillHistoryModal } from './RoomBillHistoryModal';
 import { DueBillsAlertBanner } from './DueBillsAlertBanner';
 import { LineBillNotifyModal } from './LineBillNotifyModal';
 import { LineBatchBillModal } from './LineBatchBillModal';
+import { BatchBillDateModal, BillDatePatchItem } from './BatchBillDateModal';
 import { MeterPhotoLightboxModal } from './MeterPhotoLightboxModal';
 import { isBillPendingLineSlipReview } from '../../lib/lineService';
 
@@ -40,6 +41,8 @@ interface UtilityCalculatorProps {
   onDeleteBill?: (billId: string) => void;
   onOpenInvoiceModal: (bill: UtilityBill) => void;
   onUpdateBillStatus?: (billId: string, status: 'paid' | 'unpaid') => void;
+  onBatchUpdateBillDates?: (items: BillDatePatchItem[]) => void;
+  onUpdateBillMeters?: (billId: string, readings: { prevElecMeter: number; currElecMeter: number }) => void;
   onUpdateBillMeterImages?: (
     billId: string,
     images: { prevElecMeterImage?: string | null; currElecMeterImage?: string | null }
@@ -60,11 +63,18 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
   onDeleteBill,
   onOpenInvoiceModal,
   onUpdateBillStatus,
+  onBatchUpdateBillDates,
+  onUpdateBillMeters,
   onUpdateBillMeterImages,
   existingBills,
   property,
 }) => {
   const [selectedMonth, setSelectedMonth] = useState('2026-08');
+  const [defaultDueDate, setDefaultDueDate] = useState<string>(() => {
+    const d = new Date();
+    d.setDate(d.getDate() + 10);
+    return d.toISOString().split('T')[0];
+  });
   const [showConfigModal, setShowConfigModal] = useState(false);
   const [activeTab, setActiveTab] = useState<'matrix' | 'all_bills' | 'simulator'>('matrix');
   const [statusFilter, setStatusFilter] = useState<'all' | 'occupied'>('occupied');
@@ -74,6 +84,19 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
   const [selectedRoomForHistory, setSelectedRoomForHistory] = useState<Room | null>(null);
   const [lineNotifyBill, setLineNotifyBill] = useState<UtilityBill | null>(null);
   const [showBatchLineModal, setShowBatchLineModal] = useState(false);
+  const [showBatchDateModal, setShowBatchDateModal] = useState(false);
+  const [batchDateInitialSelectedIds, setBatchDateInitialSelectedIds] = useState<string[] | undefined>(undefined);
+  const [selectedHistoryBillIds, setSelectedHistoryBillIds] = useState<Record<string, boolean>>({});
+  const [quickBulkDueDate, setQuickBulkDueDate] = useState<string>(() => {
+    const d = new Date();
+    d.setDate(d.getDate() + 10);
+    return d.toISOString().split('T')[0];
+  });
+  const [editingDueBillId, setEditingDueBillId] = useState<string | null>(null);
+  const [editingDueInput, setEditingDueInput] = useState<string>('');
+  const [editingElecBillId, setEditingElecBillId] = useState<string | null>(null);
+  const [editPrevElecInput, setEditPrevElecInput] = useState<string>('');
+  const [editCurrElecInput, setEditCurrElecInput] = useState<string>('');
   const [photoLightboxRoomId, setPhotoLightboxRoomId] = useState<string | null>(null);
   const [photoLightboxBillId, setPhotoLightboxBillId] = useState<string | null>(null);
   const [uploadingElecPhotoKey, setUploadingElecPhotoKey] = useState<string | null>(null);
@@ -523,9 +546,9 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
     const billNumberSuffix = sameMonthBills.length > 0 ? `-${sameMonthBills.length + 1}` : '';
     const billNumber = `INV-${selectedMonth.replace('-', '')}-${room.number}${billNumberSuffix}`;
     const todayStr = new Date().toISOString().split('T')[0];
-    const dueDate = new Date();
-    dueDate.setDate(dueDate.getDate() + 10);
-    const dueDateStr = dueDate.toISOString().split('T')[0];
+    const fallbackDue = new Date();
+    fallbackDue.setDate(fallbackDue.getDate() + 10);
+    const dueDateStr = defaultDueDate || fallbackDue.toISOString().split('T')[0];
 
     const newBill: UtilityBill = {
       id: `bill-${Date.now()}-${room.id}-${Math.floor(Math.random() * 1000)}`,
@@ -617,7 +640,7 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
         tenantPhone: occupant?.phone || r.currentTenant?.phone || '',
         monthYear: selectedMonth,
         billingDate: new Date().toISOString().split('T')[0],
-        dueDate: new Date(Date.now() + 10 * 86400000).toISOString().split('T')[0],
+        dueDate: defaultDueDate || new Date(Date.now() + 10 * 86400000).toISOString().split('T')[0],
         prevWaterMeter: draft.prevWater,
         currWaterMeter: draft.currWater,
         waterUnits,
@@ -689,6 +712,7 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
         onOpenLineModal={(b) => setLineNotifyBill(b)}
         onOpenInvoiceModal={onOpenInvoiceModal}
         onUpdateBillStatus={onUpdateBillStatus}
+        onBatchUpdateBillDates={onBatchUpdateBillDates}
       />
 
       {/* Header Banner & Live Unit Rate Bar */}
@@ -807,6 +831,19 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
                 />
               </div>
 
+              {/* Default Due Date for New/Batch Bills */}
+              <div className="flex items-center gap-2 bg-slate-50 px-3 py-2 rounded-xl border border-slate-200 text-xs">
+                <Calendar className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                <span className="text-slate-500 whitespace-nowrap">วันจ่ายบิล:</span>
+                <input
+                  type="date"
+                  value={defaultDueDate}
+                  onChange={(e) => setDefaultDueDate(e.target.value)}
+                  className="bg-transparent text-slate-900 font-mono tabular-nums font-bold outline-none cursor-pointer"
+                  title="กำหนดวันจ่ายบิลเริ่มต้นเมื่อออกบิลใหม่หรือออกบิลทุกห้อง"
+                />
+              </div>
+
               {/* Status Filter */}
               <div className="flex items-center bg-slate-100 p-1 rounded-xl text-xs">
                 <button
@@ -836,6 +873,20 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
 
             {/* Batch Actions */}
             <div className="flex flex-wrap items-center gap-2">
+              {onBatchUpdateBillDates && existingBills.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBatchDateInitialSelectedIds(undefined);
+                    setShowBatchDateModal(true);
+                  }}
+                  className="w-full sm:w-auto px-3.5 py-2.5 bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Calendar className="w-4 h-4 text-indigo-600" />
+                  <span>แก้วันจ่ายบิลพร้อมกัน</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setShowBatchLineModal(true)}
@@ -1511,7 +1562,7 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
               </div>
             </div>
 
-            {/* Search Input & Batch LINE */}
+            {/* Search Input & Batch Actions */}
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative flex-1 sm:flex-initial">
                 <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
@@ -1520,19 +1571,92 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
                   placeholder="ค้นหาห้อง, ผู้เช่า, เลขที่บิล..."
                   value={historySearchQuery}
                   onChange={(e) => setHistorySearchQuery(e.target.value)}
-                  className="w-full md:w-56 bg-slate-50 border border-slate-200 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-800 outline-none focus:bg-white focus:border-indigo-500"
+                  className="w-full md:w-52 bg-slate-50 border border-slate-200 rounded-xl pl-8 pr-3 py-1.5 text-xs text-slate-800 outline-none focus:bg-white focus:border-indigo-500"
                 />
               </div>
+              {onBatchUpdateBillDates && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const checked = filteredAllBills
+                      .filter((b) => selectedHistoryBillIds[b.id])
+                      .map((b) => b.id);
+                    setBatchDateInitialSelectedIds(checked.length > 0 ? checked : undefined);
+                    setShowBatchDateModal(true);
+                  }}
+                  className="px-3.5 py-1.5 bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
+                >
+                  <Calendar className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>แก้วันจ่ายบิลพร้อมกัน</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setShowBatchLineModal(true)}
-                className="px-3.5 py-1.5 bg-[#06C755] hover:bg-[#05b34c] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer transition-colors"
+                className="px-3.5 py-1.5 bg-[#06C755] hover:bg-[#05b34c] text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer transition-colors whitespace-nowrap"
               >
                 <MessageCircle className="w-3.5 h-3.5" />
                 <span>ส่งบิล LINE รวดเดียว</span>
               </button>
             </div>
           </div>
+
+          {/* Inline Bulk Date Action Bar when rows are checked */}
+          {onBatchUpdateBillDates && (() => {
+            const selectedInTable = filteredAllBills.filter((b) => selectedHistoryBillIds[b.id]);
+            if (selectedInTable.length === 0) return null;
+            return (
+              <div className="bg-indigo-50/80 border border-indigo-200 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="flex items-center gap-2 font-semibold text-indigo-950">
+                  <CheckCircle2 className="w-4 h-4 text-indigo-600 shrink-0" />
+                  <span>
+                    เลือกแล้ว <strong className="font-mono tabular-nums">{selectedInTable.length}</strong> บิล — ตั้งวันจ่ายบิลให้เหมือนกันทุกบิลที่เลือก:
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="date"
+                    value={quickBulkDueDate}
+                    onChange={(e) => setQuickBulkDueDate(e.target.value)}
+                    className="bg-white border border-indigo-300 rounded-lg px-2.5 py-1.5 text-xs font-mono tabular-nums font-bold text-slate-900 outline-none cursor-pointer"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!quickBulkDueDate) return;
+                      onBatchUpdateBillDates(
+                        selectedInTable.map((b) => ({ billId: b.id, dueDate: quickBulkDueDate }))
+                      );
+                      setSavedSuccessMsg(
+                        `อัปเดตวันจ่ายบิลทั้ง ${selectedInTable.length} รายการเป็นวันที่ ${formatDateThai(quickBulkDueDate)} เรียบร้อยแล้ว`
+                      );
+                      setTimeout(() => setSavedSuccessMsg(null), 3500);
+                    }}
+                    className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-bold transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    ใช้วันเดียวกันทั้ง {selectedInTable.length} บิล
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBatchDateInitialSelectedIds(selectedInTable.map((b) => b.id));
+                      setShowBatchDateModal(true);
+                    }}
+                    className="px-3 py-1.5 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 rounded-lg font-semibold transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    ปรับแยก / แก้วันอื่น
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedHistoryBillIds({})}
+                    className="px-2.5 py-1.5 text-slate-500 hover:text-slate-800 font-medium cursor-pointer"
+                  >
+                    ล้างที่เลือก
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Bills List Table */}
           <div className="bg-white border border-slate-200 rounded-2xl md:rounded-3xl overflow-hidden shadow-sm">
@@ -1551,8 +1675,29 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>
                     <tr className="bg-slate-50/80 border-b border-slate-100 text-slate-500 uppercase tracking-wider text-[11px]">
+                      {onBatchUpdateBillDates && (
+                        <th className="py-3 pl-4 pr-1 w-9">
+                          <input
+                            type="checkbox"
+                            checked={
+                              filteredAllBills.length > 0 &&
+                              filteredAllBills.every((b) => selectedHistoryBillIds[b.id])
+                            }
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              const next = { ...selectedHistoryBillIds };
+                              for (const b of filteredAllBills) {
+                                next[b.id] = checked;
+                              }
+                              setSelectedHistoryBillIds(next);
+                            }}
+                            className="w-4 h-4 rounded accent-indigo-600 cursor-pointer"
+                            aria-label="เลือกบิลทั้งหมดในหน้านี้"
+                          />
+                        </th>
+                      )}
                       <th className="py-3 px-4 font-semibold">ห้อง / ผู้เช่า</th>
-                      <th className="py-3 px-3 font-semibold">รอบเดือน / เลขที่บิล</th>
+                      <th className="py-3 px-3 font-semibold">รอบเดือน / วันจ่ายบิล</th>
                       <th className="py-3 px-3 font-semibold text-center bg-amber-50/40 text-amber-800">มิเตอร์ไฟฟ้า (kWh)</th>
                       <th className="py-3 px-3 font-semibold text-center bg-sky-50/40 text-sky-800">มิเตอร์น้ำ (m³)</th>
                       <th className="py-3 px-3 font-semibold text-right">ค่าเช่า + ส่วนกลาง</th>
@@ -1570,7 +1715,28 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
                       ).length;
 
                       return (
-                        <tr key={bill.id} className="hover:bg-slate-50/70 transition-colors">
+                        <tr
+                          key={bill.id}
+                          className={`transition-colors ${
+                            selectedHistoryBillIds[bill.id] ? 'bg-indigo-50/40 hover:bg-indigo-50/60' : 'hover:bg-slate-50/70'
+                          }`}
+                        >
+                          {onBatchUpdateBillDates && (
+                            <td className="py-3.5 pl-4 pr-1">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(selectedHistoryBillIds[bill.id])}
+                                onChange={() =>
+                                  setSelectedHistoryBillIds((prev) => ({
+                                    ...prev,
+                                    [bill.id]: !prev[bill.id],
+                                  }))
+                                }
+                                className="w-4 h-4 rounded accent-indigo-600 cursor-pointer"
+                                aria-label={`เลือกบิลห้อง ${bill.roomNumber}`}
+                              />
+                            </td>
+                          )}
                           {/* Room & Tenant */}
                           <td className="py-3.5 px-4">
                             <div className="flex items-center gap-2.5">
@@ -1594,23 +1760,179 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
                             </div>
                           </td>
 
-                          {/* Month & Bill Number */}
+                          {/* Month, Bill Number & Editable Due Date */}
                           <td className="py-3 px-3">
-                            <div className="font-mono font-bold text-slate-900">{bill.monthYear}</div>
-                            <div className="text-[11px] text-slate-400 font-mono">{bill.billNumber}</div>
-                            <div className="text-[10px] text-slate-400">{bill.billingDate}</div>
+                            <div className="font-mono tabular-nums font-bold text-slate-900">{bill.monthYear}</div>
+                            <div className="text-[11px] text-slate-400 font-mono tabular-nums">{bill.billNumber}</div>
+                            {editingDueBillId === bill.id && onBatchUpdateBillDates ? (
+                              <div className="mt-1 flex items-center gap-1">
+                                <input
+                                  type="date"
+                                  value={editingDueInput}
+                                  onChange={(e) => setEditingDueInput(e.target.value)}
+                                  className="bg-white border border-indigo-400 rounded-md px-1.5 py-0.5 text-[11px] font-mono tabular-nums text-slate-900 outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (editingDueInput) {
+                                      onBatchUpdateBillDates([{ billId: bill.id, dueDate: editingDueInput }]);
+                                      setSavedSuccessMsg(`อัปเดตวันจ่ายบิลห้อง ${bill.roomNumber} เป็น ${formatDateThai(editingDueInput)} แล้ว`);
+                                      setTimeout(() => setSavedSuccessMsg(null), 3000);
+                                    }
+                                    setEditingDueBillId(null);
+                                  }}
+                                  className="p-1 bg-indigo-600 text-white rounded hover:bg-indigo-700 cursor-pointer"
+                                  title="บันทึกวันจ่ายบิล"
+                                >
+                                  <Check className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingDueBillId(null)}
+                                  className="p-1 bg-slate-100 text-slate-600 rounded hover:bg-slate-200 cursor-pointer"
+                                  title="ยกเลิก"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1 flex-wrap">
+                                <span className="font-mono tabular-nums">
+                                  ครบกำหนด {formatDateThai(bill.dueDate)}
+                                </span>
+                                {onBatchUpdateBillDates && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingDueBillId(bill.id);
+                                      setEditingDueInput(bill.dueDate || '');
+                                    }}
+                                    className="text-indigo-600 hover:text-indigo-800 p-0.5 rounded hover:bg-indigo-50 cursor-pointer"
+                                    title="แก้วันจ่ายบิลรายการนี้"
+                                  >
+                                    <Edit3 className="w-3 h-3" />
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </td>
 
                           {/* Electricity Meter */}
                           <td className="py-3 px-3 text-center bg-amber-50/20">
-                            <div className="font-mono text-xs text-amber-900">
-                              <span className="text-slate-400">{bill.prevElecMeter}</span>
-                              <span className="mx-1 text-amber-600">➔</span>
-                              <span className="font-bold">{bill.currElecMeter}</span>
-                            </div>
-                            <div className="font-mono font-bold text-amber-700 text-[11px]">
-                              {bill.elecUnits} หน่วย ({formatCurrency(bill.elecAmount)})
-                            </div>
+                            {editingElecBillId === bill.id && onUpdateBillMeters ? (
+                              (() => {
+                                const prevParsed = parseFloat(editPrevElecInput);
+                                const currParsed = parseFloat(editCurrElecInput);
+                                const valid =
+                                  Number.isFinite(prevParsed) &&
+                                  Number.isFinite(currParsed) &&
+                                  prevParsed >= 0 &&
+                                  currParsed >= 0;
+                                const previewUnits = valid ? Math.max(0, currParsed - prevParsed) : 0;
+                                const previewAmount = previewUnits * (bill.elecRate || 0);
+                                const isNegative = valid && currParsed < prevParsed;
+                                const saveBillElec = () => {
+                                  if (!valid) return;
+                                  onUpdateBillMeters(bill.id, {
+                                    prevElecMeter: prevParsed,
+                                    currElecMeter: currParsed,
+                                  });
+                                  setEditingElecBillId(null);
+                                  setSavedSuccessMsg(
+                                    `อัปเดตเลขมิเตอร์ไฟห้อง ${bill.roomNumber} เป็น ${prevParsed} ➔ ${currParsed} (${previewUnits} หน่วย) แล้ว`
+                                  );
+                                  setTimeout(() => setSavedSuccessMsg(null), 3000);
+                                };
+                                return (
+                                  <div className="inline-flex flex-col items-center gap-1">
+                                    <div className="inline-flex items-center gap-1">
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        value={editPrevElecInput}
+                                        onChange={(e) => setEditPrevElecInput(e.target.value)}
+                                        onFocus={(e) => e.target.select()}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') saveBillElec();
+                                          if (e.key === 'Escape') setEditingElecBillId(null);
+                                        }}
+                                        className="w-16 bg-white border border-amber-300 focus:border-amber-500 rounded-md px-1.5 py-0.5 text-center font-mono tabular-nums text-xs text-slate-800 outline-none"
+                                        aria-label="เลขมิเตอร์ไฟเดิม"
+                                      />
+                                      <span className="text-amber-600 font-bold text-xs">➔</span>
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        autoFocus
+                                        value={editCurrElecInput}
+                                        onChange={(e) => setEditCurrElecInput(e.target.value)}
+                                        onFocus={(e) => e.target.select()}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') saveBillElec();
+                                          if (e.key === 'Escape') setEditingElecBillId(null);
+                                        }}
+                                        className={`w-16 bg-white border rounded-md px-1.5 py-0.5 text-center font-mono tabular-nums font-bold text-xs outline-none ${
+                                          isNegative
+                                            ? 'border-rose-400 text-rose-700'
+                                            : 'border-amber-400 focus:border-amber-600 text-amber-900'
+                                        }`}
+                                        aria-label="เลขมิเตอร์ไฟใหม่"
+                                      />
+                                      <button
+                                        type="button"
+                                        disabled={!valid}
+                                        onClick={saveBillElec}
+                                        className="p-1 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white rounded-md cursor-pointer"
+                                        title="บันทึกเลขมิเตอร์ไฟ"
+                                      >
+                                        <Check className="w-3 h-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingElecBillId(null)}
+                                        className="p-1 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-md cursor-pointer"
+                                        title="ยกเลิก"
+                                      >
+                                        <X className="w-3 h-3" />
+                                      </button>
+                                    </div>
+                                    <div className={`text-[10px] font-mono tabular-nums ${isNegative ? 'text-rose-600 font-semibold' : 'text-amber-700'}`}>
+                                      {isNegative ? 'เลขใหม่น้อยกว่าเดิม (0 หน่วย)' : `${previewUnits} หน่วย (${formatCurrency(previewAmount)})`}
+                                    </div>
+                                  </div>
+                                );
+                              })()
+                            ) : (
+                              <>
+                                {onUpdateBillMeters ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingElecBillId(bill.id);
+                                      setEditPrevElecInput(String(bill.prevElecMeter ?? 0));
+                                      setEditCurrElecInput(String(bill.currElecMeter ?? 0));
+                                    }}
+                                    className="group font-mono tabular-nums text-xs text-amber-900 inline-flex items-center justify-center gap-1 px-2 py-0.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200/70 hover:border-amber-400 transition-colors cursor-pointer"
+                                    title="คลิกเพื่อแก้ไขเลขมิเตอร์ไฟ (เดิม ➔ ใหม่)"
+                                  >
+                                    <span className="text-slate-500">{bill.prevElecMeter}</span>
+                                    <span className="text-amber-600">➔</span>
+                                    <span className="font-bold">{bill.currElecMeter}</span>
+                                    <Edit3 className="w-2.5 h-2.5 text-amber-600/70 group-hover:text-amber-800 ml-0.5" />
+                                  </button>
+                                ) : (
+                                  <div className="font-mono tabular-nums text-xs text-amber-900">
+                                    <span className="text-slate-400">{bill.prevElecMeter}</span>
+                                    <span className="mx-1 text-amber-600">➔</span>
+                                    <span className="font-bold">{bill.currElecMeter}</span>
+                                  </div>
+                                )}
+                                <div className="font-mono tabular-nums font-bold text-amber-700 text-[11px] mt-0.5">
+                                  {bill.elecUnits} หน่วย ({formatCurrency(bill.elecAmount)})
+                                </div>
+                              </>
+                            )}
                             {(bill.prevElecMeterImage || bill.currElecMeterImage) ? (
                               <button
                                 type="button"
@@ -2195,6 +2517,7 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
               onOpenInvoiceModal(bill);
             }}
             onUpdateBillStatus={onUpdateBillStatus}
+            onUpdateBillMeters={onUpdateBillMeters}
             onUpdateBillMeterImages={onUpdateBillMeterImages}
             onDeleteBill={onDeleteBill}
             onGoToRecordMeter={() => {
@@ -2224,6 +2547,23 @@ export const UtilityCalculator: React.FC<UtilityCalculatorProps> = ({
         initialMonthFilter={selectedMonth}
         onOpenSingleLineModal={(b) => setLineNotifyBill(b)}
       />
+
+      {/* Batch Bill Date Editor Modal */}
+      {onBatchUpdateBillDates && (
+        <BatchBillDateModal
+          isOpen={showBatchDateModal}
+          onClose={() => setShowBatchDateModal(false)}
+          bills={existingBills}
+          onSaveDates={onBatchUpdateBillDates}
+          initialField="dueDate"
+          initialMonthFilter={activeTab === 'matrix' ? selectedMonth : historyMonthFilter}
+          initialSelectedIds={batchDateInitialSelectedIds}
+          onSavedNotice={(msg) => {
+            setSavedSuccessMsg(msg);
+            setTimeout(() => setSavedSuccessMsg(null), 3500);
+          }}
+        />
+      )}
 
       {/* Electricity Meter Photo Comparison Lightbox (Matrix Edit Mode) */}
       {photoLightboxRoomId && (() => {

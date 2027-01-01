@@ -26,6 +26,7 @@ interface RoomManagementProps {
   property?: PropertyProfile;
   onOpenInvoiceModal?: (bill: UtilityBill) => void;
   onUpdateBillStatus?: (billId: string, status: 'paid' | 'unpaid') => void;
+  onUpdateBillMeters?: (billId: string, readings: { prevElecMeter: number; currElecMeter: number }) => void;
   onUpdateBillMeterImages?: (
     billId: string,
     images: { prevElecMeterImage?: string | null; currElecMeterImage?: string | null }
@@ -46,6 +47,7 @@ export const RoomManagement: React.FC<RoomManagementProps> = ({
   property,
   onOpenInvoiceModal,
   onUpdateBillStatus,
+  onUpdateBillMeters,
   onUpdateBillMeterImages,
   onDeleteBill,
 }) => {
@@ -1019,6 +1021,7 @@ export const RoomManagement: React.FC<RoomManagementProps> = ({
               }
             }}
             onUpdateBillStatus={onUpdateBillStatus}
+            onUpdateBillMeters={onUpdateBillMeters}
             onUpdateBillMeterImages={onUpdateBillMeterImages}
             onDeleteBill={onDeleteBill}
             onGoToRecordMeter={(room) => {

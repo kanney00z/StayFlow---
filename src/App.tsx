@@ -1094,6 +1094,138 @@ export default function App() {
     }
   };
 
+  const handleBatchUpdateBillDates = (
+    items: Array<{ billId: string; dueDate?: string; billingDate?: string; paidDate?: string }>
+  ) => {
+    if (!items || items.length === 0) return;
+    const itemMap = new Map(items.map((item) => [item.billId, item]));
+    const changedBills: UtilityBill[] = [];
+
+    const updated = latestStateRef.current.bills.map((b) => {
+      const patch = itemMap.get(b.id);
+      if (!patch) return b;
+      const nextBill: UtilityBill = {
+        ...b,
+        ...(patch.dueDate !== undefined ? { dueDate: patch.dueDate } : {}),
+        ...(patch.billingDate !== undefined ? { billingDate: patch.billingDate } : {}),
+        ...(patch.paidDate !== undefined ? { paidDate: patch.paidDate } : {}),
+      };
+      changedBills.push(nextBill);
+      return nextBill;
+    });
+
+    if (changedBills.length === 0) return;
+    commitLocalMutation({ bills: updated }, [{ action: 'BILLS_UPDATE', data: updated }]);
+    saveBillsToCloud(changedBills);
+
+    if (selectedBillForInvoice && itemMap.has(selectedBillForInvoice.id)) {
+      const updatedSelected = changedBills.find((b) => b.id === selectedBillForInvoice.id);
+      if (updatedSelected) {
+        setSelectedBillForInvoice(updatedSelected);
+      }
+    }
+  };
+
+  const handleUpdateBillMeterReadings = (
+    billId: string,
+    readings: { prevElecMeter: number; currElecMeter: number }
+  ) => {
+    const prevElec = Number(readings.prevElecMeter);
+    const currElec = Number(readings.currElecMeter);
+    if (!Number.isFinite(prevElec) || !Number.isFinite(currElec) || prevElec < 0 || currElec < 0) {
+      return;
+    }
+
+    const targetBill = latestStateRef.current.bills.find((b) => b.id === billId);
+    if (!targetBill) return;
+
+    const elecUnits = Math.max(0, currElec - prevElec);
+    const elecRate = Number(targetBill.elecRate) || 0;
+    const elecAmount = elecUnits * elecRate;
+    const subtotal =
+      (Number(targetBill.roomRentAmount) || 0) +
+      (Number(targetBill.waterAmount) || 0) +
+      elecAmount +
+      (Number(targetBill.commonFee) || 0) +
+      (Number(targetBill.internetFee) || 0) +
+      (Number(targetBill.parkingFee) || 0) +
+      (Number(targetBill.trashFee) || 0) +
+      (Number(targetBill.otherFees) || 0);
+    const grandTotal = Math.max(0, subtotal - (Number(targetBill.discount) || 0));
+    const remainingBalance =
+      targetBill.paidAmount !== undefined
+        ? Math.max(0, grandTotal - targetBill.paidAmount)
+        : targetBill.paymentStatus === 'paid'
+          ? 0
+          : grandTotal;
+
+    const updatedBills = latestStateRef.current.bills.map((b) =>
+      b.id === billId
+        ? {
+            ...b,
+            prevElecMeter: prevElec,
+            currElecMeter: currElec,
+            elecUnits,
+            elecAmount,
+            subtotal,
+            grandTotal,
+            remainingBalance,
+          }
+        : b
+    );
+
+    // Check if this is the newest bill for the room so the room meter readings stay synced
+    const sameRoomBills = updatedBills.filter(
+      (b) => b.roomId === targetBill.roomId || b.roomNumber === targetBill.roomNumber
+    );
+    const getBillSortKey = (b: UtilityBill) => {
+      const m = /^bill-(\d+)/.exec(b.id);
+      const idTs = m ? Number(m[1]) : 0;
+      const dateTs = b.billingDate ? new Date(b.billingDate).getTime() || 0 : 0;
+      return { month: b.monthYear || '', dateTs, idTs };
+    };
+    const latestRoomBill = [...sameRoomBills].sort((a, b) => {
+      const ka = getBillSortKey(a);
+      const kb = getBillSortKey(b);
+      if (kb.month !== ka.month) return kb.month.localeCompare(ka.month);
+      if (kb.dateTs !== ka.dateTs) return kb.dateTs - ka.dateTs;
+      return kb.idTs - ka.idTs;
+    })[0];
+
+    const changedRooms: Room[] = [];
+    const updatedRooms =
+      latestRoomBill && latestRoomBill.id === billId
+        ? latestStateRef.current.rooms.map((r) => {
+            if (r.id === targetBill.roomId || r.number === targetBill.roomNumber) {
+              const nextR = {
+                ...r,
+                previousElecMeter: prevElec,
+                currentElecMeter: currElec,
+                meterLastUpdated: new Date().toISOString().split('T')[0],
+              };
+              changedRooms.push(nextR);
+              return nextR;
+            }
+            return r;
+          })
+        : latestStateRef.current.rooms;
+
+    const changedBill = updatedBills.find((b) => b.id === billId);
+    commitLocalMutation(
+      { bills: updatedBills, ...(changedRooms.length > 0 ? { rooms: updatedRooms } : {}) },
+      [
+        { action: 'BILLS_UPDATE', data: updatedBills },
+        ...(changedRooms.length > 0 ? [{ action: 'ROOMS_UPDATE' as const, data: updatedRooms }] : []),
+      ]
+    );
+    if (changedBill) saveBillsToCloud([changedBill]);
+    if (changedRooms.length > 0) saveRoomsToCloud(changedRooms);
+
+    if (selectedBillForInvoice && selectedBillForInvoice.id === billId && changedBill) {
+      setSelectedBillForInvoice(changedBill);
+    }
+  };
+
   const handleUpdateBillContract = (billId: string, contract: LeaseContract) => {
     const updated = latestStateRef.current.bills.map(b => {
       if (b.id !== billId) return b;
@@ -1689,6 +1821,7 @@ export default function App() {
                   }}
                   onOpenInvoiceModal={handleOpenInvoiceModal}
                   onUpdateBillStatus={handleUpdateBillStatus}
+                  onBatchUpdateBillDates={handleBatchUpdateBillDates}
                   onNewBookingClick={() => setAdminTab('bookings')}
                   onUpdateRoomMonthlyRate={handleUpdateRoomMonthlyRate}
                   onRefreshData={handleRefreshAllData}
@@ -1711,6 +1844,7 @@ export default function App() {
                   property={property}
                   onOpenInvoiceModal={handleOpenInvoiceModal}
                   onUpdateBillStatus={handleUpdateBillStatus}
+                  onUpdateBillMeters={handleUpdateBillMeterReadings}
                   onUpdateBillMeterImages={handleUpdateBillMeterImages}
                   onDeleteBill={handleDeleteBill}
                 />
@@ -1729,6 +1863,8 @@ export default function App() {
                   onDeleteBill={handleDeleteBill}
                   onOpenInvoiceModal={handleOpenInvoiceModal}
                   onUpdateBillStatus={handleUpdateBillStatus}
+                  onBatchUpdateBillDates={handleBatchUpdateBillDates}
+                  onUpdateBillMeters={handleUpdateBillMeterReadings}
                   onUpdateBillMeterImages={handleUpdateBillMeterImages}
                   existingBills={bills}
                   property={property}
@@ -1796,6 +1932,7 @@ export default function App() {
             }}
             onUpdateStatus={handleUpdateBillStatus}
             onUpdateBillPayment={handleUpdateBillPayment}
+            onBatchUpdateBillDates={handleBatchUpdateBillDates}
             onUpdateBillContract={handleUpdateBillContract}
             onUpdateBillMeterImages={handleUpdateBillMeterImages}
           />

@@ -22,6 +22,7 @@ interface AdminDashboardProps {
   onSelectRoom: (room: Room) => void;
   onOpenInvoiceModal: (bill: UtilityBill) => void;
   onUpdateBillStatus?: (billId: string, status: 'paid' | 'unpaid' | 'partial') => void;
+  onBatchUpdateBillDates?: (items: Array<{ billId: string; dueDate?: string; billingDate?: string; paidDate?: string }>) => void;
   onNewBookingClick: () => void;
   onUpdateRoomMonthlyRate?: (roomId: string, newRate: number) => void;
   onRefreshData?: () => Promise<void> | void;
@@ -37,6 +38,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onSelectRoom,
   onOpenInvoiceModal,
   onUpdateBillStatus,
+  onBatchUpdateBillDates,
   onNewBookingClick,
   onUpdateRoomMonthlyRate,
   onRefreshData,
@@ -176,6 +178,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         onOpenLineModal={(b) => setLineNotifyBill(b)}
         onOpenInvoiceModal={onOpenInvoiceModal}
         onUpdateBillStatus={onUpdateBillStatus}
+        onBatchUpdateBillDates={onBatchUpdateBillDates}
       />
 
       {/* 4 Main Stat Metric Cards */}

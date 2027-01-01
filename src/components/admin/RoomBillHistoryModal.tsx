@@ -5,7 +5,7 @@ import {
   Trash2, Eye, TrendingUp, Calendar, User, 
   Building, AlertTriangle, ArrowRight, ShieldCheck,
   Search, Filter, Plus, Printer, BarChart3, ChevronRight, Hash,
-  Sparkles, Check, Image as ImageIcon, CreditCard, DollarSign, Camera
+  Sparkles, Check, Image as ImageIcon, CreditCard, DollarSign, Camera, Edit3
 } from 'lucide-react';
 import { Room, UtilityBill, PropertyProfile } from '../../types';
 import { formatCurrency, formatNumber, formatDateThai } from '../../utils/formatters';
@@ -20,6 +20,7 @@ interface RoomBillHistoryModalProps {
   onClose: () => void;
   onOpenInvoiceModal: (bill: UtilityBill) => void;
   onUpdateBillStatus?: (billId: string, status: 'paid' | 'unpaid' | 'partial') => void;
+  onUpdateBillMeters?: (billId: string, readings: { prevElecMeter: number; currElecMeter: number }) => void;
   onUpdateBillMeterImages?: (
     billId: string,
     images: { prevElecMeterImage?: string | null; currElecMeterImage?: string | null }
@@ -35,6 +36,7 @@ export const RoomBillHistoryModal: React.FC<RoomBillHistoryModalProps> = ({
   onClose,
   onOpenInvoiceModal,
   onUpdateBillStatus,
+  onUpdateBillMeters,
   onUpdateBillMeterImages,
   onDeleteBill,
   onGoToRecordMeter,
@@ -44,6 +46,24 @@ export const RoomBillHistoryModal: React.FC<RoomBillHistoryModalProps> = ({
   const [billToDelete, setBillToDelete] = useState<UtilityBill | null>(null);
   const [selectedSlipBill, setSelectedSlipBill] = useState<UtilityBill | null>(null);
   const [selectedMeterPhotoBillId, setSelectedMeterPhotoBillId] = useState<string | null>(null);
+  const [editingElecBillId, setEditingElecBillId] = useState<string | null>(null);
+  const [editPrevElecInput, setEditPrevElecInput] = useState<string>('');
+  const [editCurrElecInput, setEditCurrElecInput] = useState<string>('');
+
+  const handleStartEditElec = (bill: UtilityBill) => {
+    setEditingElecBillId(bill.id);
+    setEditPrevElecInput(String(bill.prevElecMeter ?? 0));
+    setEditCurrElecInput(String(bill.currElecMeter ?? 0));
+  };
+
+  const handleSaveEditElec = (bill: UtilityBill) => {
+    if (!onUpdateBillMeters) return;
+    const prevVal = parseFloat(editPrevElecInput);
+    const currVal = parseFloat(editCurrElecInput);
+    if (!Number.isFinite(prevVal) || !Number.isFinite(currVal) || prevVal < 0 || currVal < 0) return;
+    onUpdateBillMeters(bill.id, { prevElecMeter: prevVal, currElecMeter: currVal });
+    setEditingElecBillId(null);
+  };
 
   const selectedMeterPhotoBill = useMemo(
     () => (selectedMeterPhotoBillId ? bills.find((b) => b.id === selectedMeterPhotoBillId) || null : null),
@@ -551,14 +571,99 @@ export const RoomBillHistoryModal: React.FC<RoomBillHistoryModalProps> = ({
 
                             {/* Electricity Meters */}
                             <td className="py-3.5 px-2.5 text-center bg-amber-50/20 whitespace-nowrap">
-                              <div className="font-mono text-xs text-slate-700 inline-flex items-center justify-center gap-1 px-2 py-0.5 rounded-lg bg-amber-50 border border-amber-200/60">
-                                <span>{bill.prevElecMeter}</span>
-                                <span className="text-amber-500 font-bold">➔</span>
-                                <span className="font-bold text-amber-900">{bill.currElecMeter}</span>
-                              </div>
-                              <div className="text-[10px] text-amber-700 font-mono mt-0.5">
-                                {bill.elecUnits} หน่วย ({formatCurrency(bill.elecAmount)})
-                              </div>
+                              {editingElecBillId === bill.id && onUpdateBillMeters ? (
+                                (() => {
+                                  const prevParsed = parseFloat(editPrevElecInput);
+                                  const currParsed = parseFloat(editCurrElecInput);
+                                  const valid = Number.isFinite(prevParsed) && Number.isFinite(currParsed) && prevParsed >= 0 && currParsed >= 0;
+                                  const previewUnits = valid ? Math.max(0, currParsed - prevParsed) : 0;
+                                  const previewAmount = previewUnits * (bill.elecRate || 0);
+                                  const isNegative = valid && currParsed < prevParsed;
+                                  return (
+                                    <div className="inline-flex flex-col items-center gap-1">
+                                      <div className="inline-flex items-center gap-1">
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          value={editPrevElecInput}
+                                          onChange={(e) => setEditPrevElecInput(e.target.value)}
+                                          onFocus={(e) => e.target.select()}
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Enter') handleSaveEditElec(bill);
+                                            if (e.key === 'Escape') setEditingElecBillId(null);
+                                          }}
+                                          className="w-16 bg-white border border-amber-300 focus:border-amber-500 rounded-md px-1.5 py-0.5 text-center font-mono tabular-nums text-xs text-slate-800 outline-none"
+                                          aria-label="เลขมิเตอร์ไฟเดิม"
+                                        />
+                                        <span className="text-amber-500 font-bold text-xs">➔</span>
+                                        <input
+                                          type="number"
+                                          min={0}
+                                          autoFocus
+                                          value={editCurrElecInput}
+                                          onChange={(e) => setEditCurrElecInput(e.target.value)}
+                                          onFocus={(e) => e.target.select()}
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Enter') handleSaveEditElec(bill);
+                                            if (e.key === 'Escape') setEditingElecBillId(null);
+                                          }}
+                                          className={`w-16 bg-white border rounded-md px-1.5 py-0.5 text-center font-mono tabular-nums font-bold text-xs outline-none ${
+                                            isNegative
+                                              ? 'border-rose-400 text-rose-700'
+                                              : 'border-amber-400 focus:border-amber-600 text-amber-900'
+                                          }`}
+                                          aria-label="เลขมิเตอร์ไฟใหม่"
+                                        />
+                                        <button
+                                          type="button"
+                                          disabled={!valid}
+                                          onClick={() => handleSaveEditElec(bill)}
+                                          className="p-1 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 text-white rounded-md cursor-pointer"
+                                          title="บันทึกเลขมิเตอร์ไฟ"
+                                        >
+                                          <Check className="w-3 h-3" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setEditingElecBillId(null)}
+                                          className="p-1 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-md cursor-pointer"
+                                          title="ยกเลิก"
+                                        >
+                                          <X className="w-3 h-3" />
+                                        </button>
+                                      </div>
+                                      <div className={`text-[10px] font-mono tabular-nums ${isNegative ? 'text-rose-600 font-semibold' : 'text-amber-700'}`}>
+                                        {isNegative ? 'เลขใหม่น้อยกว่าเดิม (0 หน่วย)' : `${previewUnits} หน่วย (${formatCurrency(previewAmount)})`}
+                                      </div>
+                                    </div>
+                                  );
+                                })()
+                              ) : (
+                                <>
+                                  {onUpdateBillMeters ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleStartEditElec(bill)}
+                                      className="group font-mono tabular-nums text-xs text-slate-700 inline-flex items-center justify-center gap-1 px-2 py-0.5 rounded-lg bg-amber-50 hover:bg-amber-100 border border-amber-200/60 hover:border-amber-400 transition-colors cursor-pointer"
+                                      title="คลิกเพื่อแก้ไขเลขมิเตอร์ไฟ (เดิม ➔ ใหม่)"
+                                    >
+                                      <span>{bill.prevElecMeter}</span>
+                                      <span className="text-amber-500 font-bold">➔</span>
+                                      <span className="font-bold text-amber-900">{bill.currElecMeter}</span>
+                                      <Edit3 className="w-2.5 h-2.5 text-amber-600/70 group-hover:text-amber-800 ml-0.5" />
+                                    </button>
+                                  ) : (
+                                    <div className="font-mono tabular-nums text-xs text-slate-700 inline-flex items-center justify-center gap-1 px-2 py-0.5 rounded-lg bg-amber-50 border border-amber-200/60">
+                                      <span>{bill.prevElecMeter}</span>
+                                      <span className="text-amber-500 font-bold">➔</span>
+                                      <span className="font-bold text-amber-900">{bill.currElecMeter}</span>
+                                    </div>
+                                  )}
+                                  <div className="text-[10px] text-amber-700 font-mono tabular-nums mt-0.5">
+                                    {bill.elecUnits} หน่วย ({formatCurrency(bill.elecAmount)})
+                                  </div>
+                                </>
+                              )}
                               {(bill.prevElecMeterImage || bill.currElecMeterImage) ? (
                                 <button
                                   type="button"

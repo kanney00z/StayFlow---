@@ -9,11 +9,13 @@ import {
   Send,
   Receipt,
   Eye,
+  Calendar,
 } from 'lucide-react';
 import { UtilityBill, PropertyProfile, Tenant } from '../../types';
 import { formatCurrency, formatDateThai } from '../../utils/formatters';
 import { getBillDueStatus, isBillPendingLineSlipReview } from '../../lib/lineService';
 import { LineBatchBillModal } from './LineBatchBillModal';
+import { BatchBillDateModal, BillDatePatchItem } from './BatchBillDateModal';
 
 interface DueBillsAlertBannerProps {
   bills: UtilityBill[];
@@ -22,6 +24,7 @@ interface DueBillsAlertBannerProps {
   onOpenLineModal: (bill: UtilityBill) => void;
   onOpenInvoiceModal?: (bill: UtilityBill) => void;
   onUpdateBillStatus?: (billId: string, status: 'paid' | 'unpaid' | 'partial') => void;
+  onBatchUpdateBillDates?: (items: BillDatePatchItem[]) => void;
 }
 
 export const DueBillsAlertBanner: React.FC<DueBillsAlertBannerProps> = ({
@@ -31,9 +34,11 @@ export const DueBillsAlertBanner: React.FC<DueBillsAlertBannerProps> = ({
   onOpenLineModal,
   onOpenInvoiceModal,
   onUpdateBillStatus,
+  onBatchUpdateBillDates,
 }) => {
   const [isExpanded, setIsExpanded] = useState(true);
   const [isBatchModalOpen, setIsBatchModalOpen] = useState(false);
+  const [isBatchDateModalOpen, setIsBatchDateModalOpen] = useState(false);
 
   // Bills that already received a payment slip (e.g. from LINE) and await admin confirmation
   const pendingSlipBills = bills.filter((b) => isBillPendingLineSlipReview(b));
@@ -160,7 +165,19 @@ export const DueBillsAlertBanner: React.FC<DueBillsAlertBannerProps> = ({
             </div>
 
             {/* Action Controls */}
-            <div className="flex items-center gap-2 ml-auto">
+            <div className="flex flex-wrap items-center gap-2 ml-auto">
+              {onBatchUpdateBillDates && (
+                <button
+                  type="button"
+                  onClick={() => setIsBatchDateModalOpen(true)}
+                  className="px-3 py-2 bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  title="แก้วันจ่ายบิลพร้อมกันให้เป็นวันเดียวกัน"
+                >
+                  <Calendar className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>แก้วันจ่ายบิลพร้อมกัน</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setIsBatchModalOpen(true)}
@@ -269,6 +286,19 @@ export const DueBillsAlertBanner: React.FC<DueBillsAlertBannerProps> = ({
         initialScope="due"
         onOpenSingleLineModal={onOpenLineModal}
       />
+
+      {/* Batch Bill Date Editor Modal */}
+      {onBatchUpdateBillDates && (
+        <BatchBillDateModal
+          isOpen={isBatchDateModalOpen}
+          onClose={() => setIsBatchDateModalOpen(false)}
+          bills={bills}
+          onSaveDates={onBatchUpdateBillDates}
+          initialField="dueDate"
+          initialStatusFilter="unpaid"
+          initialSelectedIds={dueBills.map((b) => b.id)}
+        />
+      )}
     </div>
   );
 };
